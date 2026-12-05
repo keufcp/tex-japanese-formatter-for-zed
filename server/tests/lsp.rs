@@ -362,6 +362,19 @@ fn settings_with_only_unknown_keys_are_reported() {
 }
 
 #[test]
+fn invalid_frontmatter_is_reported() {
+    let mut client = Client::start(json!({ "targetLanguages": ["markdown"] }));
+    let text = "---\na:\n\t- x、\n---\n本文、です。\n";
+    client.open("file:///doc.md", "markdown", text);
+    let edits = client.format("file:///doc.md");
+    // The body is converted, the frontmatter is left as it is.
+    assert_eq!(apply(text, &edits), "---\na:\n\t- x、\n---\n本文，です．\n");
+    let warning = client.expect_warning();
+    assert!(warning.starts_with("file:///doc.md: "), "{warning}");
+    assert!(warning.contains("invalid YAML at line 3"), "{warning}");
+}
+
+#[test]
 fn invalid_mdx_is_left_untouched() {
     let mut client = Client::start(json!({ "targetLanguages": ["mdx"] }));
     client.open("file:///broken.mdx", "mdx", "<Note>\n本文、\n");

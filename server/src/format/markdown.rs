@@ -11,7 +11,7 @@ use oxc_diagnostics::OxcDiagnostic;
 use oxc_parser::Parser;
 use oxc_span::SourceType;
 
-use super::{FormatOptions, yaml};
+use super::{Conversion, FormatOptions, yaml};
 
 #[derive(Debug, Clone, Copy)]
 pub enum Flavor {
@@ -158,13 +158,25 @@ pub fn convertible_ranges(
     text: &str,
     flavor: Flavor,
     options: &FormatOptions,
-) -> Result<Vec<Range<usize>>, String> {
+) -> Result<Conversion, String> {
     let tree = markdown::to_mdast(text, &parse_options(flavor))
         .map_err(|message| format!("failed to parse document: {message}"))?;
 
     let mut ranges = Vec::new();
+    let mut warnings = Vec::new();
+    // Frontmatter is only at the start of the document, a child of the root.
+    for node in tree.children().into_iter().flatten() {
+        if let Node::Yaml(_) = node
+            && let Some(range) = byte_range(node)
+        {
+            match frontmatter_ranges(text, range, options) {
+                Ok(values) => ranges.extend(values),
+                Err(warning) => warnings.push(warning),
+            }
+        }
+    }
     collect(&tree, text, options, &mut ranges);
-    Ok(ranges)
+    Ok(Conversion { ranges, warnings })
 }
 
 fn byte_range(node: &Node) -> Option<Range<usize>> {
@@ -288,11 +300,8 @@ fn collect(node: &Node, text: &str, options: &FormatOptions, ranges: &mut Vec<Ra
             if element.name.as_deref().is_some_and(is_code_element) => {}
         Node::MdxJsxFlowElement(element)
             if element.name.as_deref().is_some_and(is_code_element) => {}
-        Node::Yaml(_) => {
-            if let Some(range) = byte_range(node) {
-                ranges.extend(frontmatter_ranges(text, range, options));
-            }
-        }
+        // Handled in `convertible_ranges`.
+        Node::Yaml(_) => {}
         Node::Link(_) if is_autolink(node, text) => {}
         // In `[label]` and `[label][]` the text is also the label that must
         // match the definition, so converting it would break the link.
@@ -326,14 +335,15 @@ fn collect(node: &Node, text: &str, options: &FormatOptions, ranges: &mut Vec<Ra
 }
 
 /// `range` covers the whole frontmatter including both `---` fences.
+/// If the frontmatter is not valid YAML, returns a warning to report.
 fn frontmatter_ranges(
     text: &str,
     range: Range<usize>,
     options: &FormatOptions,
-) -> Vec<Range<usize>> {
+) -> Result<Vec<Range<usize>>, String> {
     let block = &text[range.clone()];
     let Some(first_newline) = block.find('\n') else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let body_start = range.start + first_newline + 1;
     let body_end = text[..range.end]
@@ -342,13 +352,23 @@ fn frontmatter_ranges(
         .unwrap_or(range.end)
         .max(body_start);
 
-    yaml::value_ranges(
+    match yaml::value_ranges(
         &text[body_start..body_end],
         options.frontmatter_exclude_keys,
-    )
-    .into_iter()
-    .map(|value| value.start + body_start..value.end + body_start)
-    .collect()
+    ) {
+        Ok(values) => Ok(values
+            .into_iter()
+            .map(|value| value.start + body_start..value.end + body_start)
+            .collect()),
+        Err(error) => {
+            // `error.line` counts from the first line of the YAML.
+            let line = text[..body_start].matches('\n').count() + error.line;
+            Err(format!(
+                "left the frontmatter unconverted, invalid YAML at line {line}: {}",
+                error.message
+            ))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -816,6 +836,49 @@ mod tests {
         let expected = "---\na: &x # 注、\n  値，\nb: !!str # 注、\n  値，\n---\n\n本文，\n";
         assert_eq!(md(input), expected);
         assert_eq!(mdx(input), expected);
+    }
+
+    #[test]
+    fn invalid_frontmatter_is_reported() {
+        use super::{Flavor, convertible_ranges};
+        use crate::format::{FormatOptions, apply};
+
+        let options = FormatOptions {
+            frontmatter_exclude_keys: &[],
+        };
+        for (input, expected, line) in [
+            // Indented with a tab.
+            (
+                "---\na:\n\t- x、\n---\n本文、\n",
+                "---\na:\n\t- x、\n---\n本文，\n",
+                3,
+            ),
+            (
+                "---\ntitle: 題、\ndesc: a: b、\n---\n本文、\n",
+                "---\ntitle: 題、\ndesc: a: b、\n---\n本文，\n",
+                3,
+            ),
+            (
+                "---\r\ntitle: 題、\r\ndesc: a: b、\r\n---\r\n本文、\r\n",
+                "---\r\ntitle: 題、\r\ndesc: a: b、\r\n---\r\n本文，\r\n",
+                3,
+            ),
+        ] {
+            for flavor in [Flavor::Markdown, Flavor::Mdx] {
+                let conversion = convertible_ranges(input, flavor, &options).unwrap();
+                assert_eq!(apply(input, &conversion.ranges), expected);
+                assert_eq!(conversion.warnings.len(), 1, "{input}");
+                let warning = &conversion.warnings[0];
+                assert!(
+                    warning.contains(&format!("invalid YAML at line {line}:")),
+                    "{warning}"
+                );
+            }
+        }
+
+        let input = "---\ntitle: 題、\n---\n本文、\n";
+        let conversion = convertible_ranges(input, Flavor::Markdown, &options).unwrap();
+        assert!(conversion.warnings.is_empty());
     }
 
     #[test]

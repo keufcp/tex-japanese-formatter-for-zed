@@ -17,9 +17,17 @@ struct Container {
     current_key: Option<String>,
 }
 
+/// A syntax error in the YAML.
+#[derive(Debug, PartialEq, Eq)]
+pub struct YamlError {
+    /// The line of the error in the YAML source (1-indexed).
+    pub line: usize,
+    pub message: String,
+}
+
 /// Returns the byte ranges of scalar values in `source`.
-/// If the YAML cannot be parsed, nothing is converted.
-pub fn value_ranges(source: &str, exclude_keys: &[String]) -> Vec<Range<usize>> {
+/// If the YAML cannot be parsed, returns the error and nothing is converted.
+pub fn value_ranges(source: &str, exclude_keys: &[String]) -> Result<Vec<Range<usize>>, YamlError> {
     let char_to_byte: Vec<usize> = source
         .char_indices()
         .map(|(offset, _)| offset)
@@ -31,9 +39,10 @@ pub fn value_ranges(source: &str, exclude_keys: &[String]) -> Vec<Range<usize>> 
     let mut stack: Vec<Container> = Vec::new();
 
     for result in Parser::new_from_str(source) {
-        let Ok((event, span)) = result else {
-            return Vec::new();
-        };
+        let (event, span) = result.map_err(|error| YamlError {
+            line: error.marker().line(),
+            message: error.info().to_string(),
+        })?;
 
         match event {
             Event::Scalar(value, style, ..) => {
@@ -80,7 +89,7 @@ pub fn value_ranges(source: &str, exclude_keys: &[String]) -> Vec<Range<usize>> 
         }
     }
 
-    ranges
+    Ok(ranges)
 }
 
 /// The span of a scalar may include its anchor (`&name`), its tag (`!tag`),
@@ -184,7 +193,7 @@ mod tests {
 
     fn convert(source: &str, exclude_keys: &[&str]) -> String {
         let keys: Vec<String> = exclude_keys.iter().map(|key| key.to_string()).collect();
-        let ranges = value_ranges(source, &keys);
+        let ranges = value_ranges(source, &keys).unwrap_or_default();
         crate::format::apply(source, &ranges)
     }
 
@@ -311,6 +320,16 @@ mod tests {
     #[test]
     fn invalid_yaml_is_untouched() {
         assert_eq!(convert("a: [未閉じ、\n", &[]), "a: [未閉じ、\n");
+    }
+
+    #[test]
+    fn invalid_yaml_is_reported() {
+        let error = value_ranges("a: 1\nb:\n\t- x、\n", &[]).unwrap_err();
+        assert_eq!(error.line, 3, "{error:?}");
+        assert!(!error.message.is_empty());
+        let error = value_ranges("a: 1\ndesc: a: b、\n", &[]).unwrap_err();
+        assert_eq!(error.line, 2, "{error:?}");
+        assert!(value_ranges("", &[]).unwrap().is_empty());
     }
 
     #[test]

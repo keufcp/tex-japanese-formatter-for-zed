@@ -136,14 +136,29 @@ impl LanguageServer for Backend {
         let options = FormatOptions {
             frontmatter_exclude_keys: &config.frontmatter_exclude_keys,
         };
-        let result = format::convertible_ranges(language_id, &doc.text, &options)
-            .map(|ranges| format::text_edits(&doc.text, &ranges));
+        let result =
+            format::convertible_ranges(language_id, &doc.text, &options).map(|conversion| {
+                (
+                    format::text_edits(&doc.text, &conversion.ranges),
+                    conversion.warnings,
+                )
+            });
         // Release the lock before awaiting the client, so that document
         // updates are not blocked while the log message is being sent.
         drop(documents);
 
         match result {
-            Ok(edits) => Ok(Some(edits)),
+            Ok((edits, warnings)) => {
+                for warning in warnings {
+                    self.client
+                        .log_message(
+                            MessageType::WARNING,
+                            format!("{}: {warning}", params.text_document.uri),
+                        )
+                        .await;
+                }
+                Ok(Some(edits))
+            }
             Err(message) => {
                 self.client
                     .log_message(

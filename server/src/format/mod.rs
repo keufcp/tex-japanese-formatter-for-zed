@@ -19,20 +19,32 @@ fn replacement(c: char) -> Option<&'static str> {
     }
 }
 
-/// Returns the byte ranges of `text` in which punctuation may be converted.
-/// The ranges are sorted and do not overlap.
+pub struct Conversion {
+    /// The byte ranges in which punctuation may be converted.
+    pub ranges: Vec<Range<usize>>,
+    /// Parts of the document left unconverted because they could not be
+    /// parsed, while the rest is converted.
+    pub warnings: Vec<String>,
+}
+
+/// Returns the byte ranges of `text` in which punctuation may be converted,
+/// sorted and not overlapping. Returns an error if the document cannot be
+/// parsed at all.
 pub fn convertible_ranges(
     language_id: &str,
     text: &str,
     options: &FormatOptions,
-) -> Result<Vec<Range<usize>>, String> {
-    let mut ranges = match language_id {
+) -> Result<Conversion, String> {
+    let mut conversion = match language_id {
         "markdown" => markdown::convertible_ranges(text, markdown::Flavor::Markdown, options)?,
         "mdx" => markdown::convertible_ranges(text, markdown::Flavor::Mdx, options)?,
-        _ => vec![0..text.len()],
+        _ => Conversion {
+            ranges: vec![0..text.len()],
+            warnings: Vec::new(),
+        },
     };
-    ranges.sort_by_key(|range| range.start);
-    Ok(ranges)
+    conversion.ranges.sort_by_key(|range| range.start);
+    Ok(conversion)
 }
 
 /// Builds one edit per converted character, with UTF-16 based positions.
@@ -101,8 +113,8 @@ pub fn format(language_id: &str, text: &str, exclude_keys: &[&str]) -> Result<St
     let options = FormatOptions {
         frontmatter_exclude_keys: &keys,
     };
-    let ranges = convertible_ranges(language_id, text, &options)?;
-    Ok(apply(text, &ranges))
+    let conversion = convertible_ranges(language_id, text, &options)?;
+    Ok(apply(text, &conversion.ranges))
 }
 
 #[cfg(test)]
