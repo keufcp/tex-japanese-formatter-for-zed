@@ -121,7 +121,10 @@ fn expression_signal(value: &str, kind: &MdxExpressionKind) -> MdxSignal {
         &source,
         prefix.len() + value.trim_end().len(),
         prefix.len(),
-        Code::Expression,
+        Code::Expression {
+            closing_brace: matches!(kind, MdxExpressionKind::AttributeExpression)
+                .then(|| prefix.len() + value.len()),
+        },
     )
 }
 
@@ -152,7 +155,13 @@ enum Code {
     /// comment or regular expression spans up to it. Other errors may also
     /// reach the end, such as `x as any` with a label over the whole
     /// expression, and they are reported where they start.
-    Expression,
+    Expression {
+        /// Where the `}` added after a spread (`({...props})`) is in the
+        /// source. It stands for the `}` that ends the expression in the
+        /// document, so an error there, as in `{...}`, is in the document
+        /// too.
+        closing_brace: Option<usize>,
+    },
 }
 
 /// Turns the first syntax error of `source` into a signal for markdown-rs.
@@ -172,7 +181,7 @@ fn signal(
     let rule_id = Box::new(
         match code {
             Code::Esm => "esm",
-            Code::Expression => "expression",
+            Code::Expression { .. } => "expression",
         }
         .to_string(),
     );
@@ -191,7 +200,10 @@ fn signal(
     };
     let needs_more = spans.iter().any(|&(start, end)| match code {
         Code::Esm => end >= content_end,
-        Code::Expression => start >= content_end || (end >= content_end && unterminated(start)),
+        Code::Expression { closing_brace } => {
+            closing_brace != Some(start)
+                && (start >= content_end || (end >= content_end && unterminated(start)))
+        }
     });
     if spans.is_empty() || needs_more {
         MdxSignal::Eof(error.message.to_string(), source_name, rule_id)
@@ -829,7 +841,7 @@ mod tests {
             "本文{'}、'}です。\n\n",
             "本文{/* } 、 */}です。\n\n",
             "{'{'}\n\n",
-            "<A b={\"}、\"} c={`{、`} {...{d: '}、'}} />本文、\n\n",
+            "<A b={\"}、\"} c={`{、`} {...{d: '}、'}} {...{e: {f: [1]}}} />本文、\n\n",
             "{/* 注、 */}\n\n",
             "{`、${ {a: '}'}.a }`}後、\n\n",
             "本文{/[}、]/.test(x)}と{a / 2}です。\n",
@@ -838,7 +850,7 @@ mod tests {
             "本文{'}、'}です．\n\n",
             "本文{/* } 、 */}です．\n\n",
             "{'{'}\n\n",
-            "<A b={\"}、\"} c={`{、`} {...{d: '}、'}} />本文，\n\n",
+            "<A b={\"}、\"} c={`{、`} {...{d: '}、'}} {...{e: {f: [1]}}} />本文，\n\n",
             "{/* 注、 */}\n\n",
             "{`、${ {a: '}'}.a }`}後，\n\n",
             "本文{/[}、]/.test(x)}と{a / 2}です．\n",
@@ -890,6 +902,9 @@ mod tests {
             ("a +", &expression),
             ("\"", &value),
             ("...{a: '", &spread),
+            // The added `}` closes the object, and `)` is unexpected.
+            ("...{a: 1", &spread),
+            ("...[{", &spread),
             ("`", &expression),
             ("/[", &expression),
             ("<b c=\"", &expression),
@@ -905,6 +920,13 @@ mod tests {
         }
         assert_eq!(kind("a b c", spread.clone()), "error");
         assert_eq!(kind("a b", spread.clone()), "error");
+        // An error at the added `}` is at the `}` of the document.
+        for (source, offset) in [("...", 3), ("... ", 4), ("...a +", 6)] {
+            match expression_signal(source, &spread) {
+                MdxSignal::Error(_, at, ..) => assert_eq!(at, offset, "{source}"),
+                _ => panic!("expected an error: {source}"),
+            }
+        }
     }
 
     #[test]
@@ -913,6 +935,8 @@ mod tests {
         assert!(error.contains(" 1:2: "), "{error}");
         let error = format("mdx", "a\n\nb {1 2}、\n\nc\n", &[]).unwrap_err();
         assert!(error.contains(" 3:6: "), "{error}");
+        let error = format("mdx", "<A {...} />本文、\n\n次。\n", &[]).unwrap_err();
+        assert!(error.contains(" 1:8: "), "{error}");
     }
 
     #[test]
