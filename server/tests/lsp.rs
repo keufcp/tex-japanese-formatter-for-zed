@@ -322,6 +322,46 @@ fn unknown_settings_are_reported() {
 }
 
 #[test]
+fn settings_with_only_unknown_keys_are_reported() {
+    // A client other than Zed sends a misspelled key only.
+    let mut client = Client::start(json!({ "targetLanguage": ["markdown"] }));
+    // The value is ignored, so only LaTeX is a target.
+    client.open("file:///doc.md", "markdown", "本文、です。\n");
+    assert!(client.format("file:///doc.md").is_empty());
+    let warning = client.expect_warning();
+    assert!(
+        warning.contains("ignored unknown settings: targetLanguage"),
+        "{warning}"
+    );
+
+    client.notify(
+        "workspace/didChangeConfiguration",
+        json!({ "settings": { "targetLanguages": ["markdown"] } }),
+    );
+    assert_eq!(client.format("file:///doc.md").len(), 2);
+
+    client.notify(
+        "workspace/didChangeConfiguration",
+        json!({ "settings": { "enable": false } }),
+    );
+    // The current settings are kept.
+    assert_eq!(client.format("file:///doc.md").len(), 2);
+    let warning = client.expect_warning();
+    assert!(
+        warning.contains("ignored unknown settings: enable"),
+        "{warning}"
+    );
+
+    // An empty object is ignored without a warning.
+    client.notify(
+        "workspace/didChangeConfiguration",
+        json!({ "settings": {} }),
+    );
+    assert_eq!(client.format("file:///doc.md").len(), 2);
+    assert!(client.take_warnings().is_empty());
+}
+
+#[test]
 fn invalid_mdx_is_left_untouched() {
     let mut client = Client::start(json!({ "targetLanguages": ["mdx"] }));
     client.open("file:///broken.mdx", "mdx", "<Note>\n本文、\n");

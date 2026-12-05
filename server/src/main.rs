@@ -26,18 +26,7 @@ struct Backend {
 impl Backend {
     async fn update_config(&self, value: serde_json::Value) {
         match FormatterConfig::from_value(&value) {
-            Ok(Some(parsed)) => {
-                *self.config.write().await = parsed;
-                let unknown = FormatterConfig::unknown_keys(&value);
-                if !unknown.is_empty() {
-                    self.client
-                        .log_message(
-                            MessageType::WARNING,
-                            format!("ignored unknown settings: {}", unknown.join(", ")),
-                        )
-                        .await;
-                }
-            }
+            Ok(Some(parsed)) => *self.config.write().await = parsed,
             Ok(None) => {}
             Err(error) => {
                 self.client
@@ -47,6 +36,16 @@ impl Backend {
                     )
                     .await;
             }
+        }
+        // Also when no key is known, e.g. only a misspelled one.
+        let unknown = FormatterConfig::unknown_keys(&value);
+        if !unknown.is_empty() {
+            self.client
+                .log_message(
+                    MessageType::WARNING,
+                    format!("ignored unknown settings: {}", unknown.join(", ")),
+                )
+                .await;
         }
     }
 }
