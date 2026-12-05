@@ -133,19 +133,27 @@ impl LanguageServer for Backend {
             return Ok(Some(Vec::new()));
         }
 
-        let options = FormatOptions {
-            frontmatter_exclude_keys: &config.frontmatter_exclude_keys,
-        };
-        let result =
-            format::convertible_ranges(language_id, &doc.text, &options).map(|conversion| {
+        let language_id = language_id.to_string();
+        let text = doc.text.clone();
+        // Release the lock before parsing, so that document updates are not
+        // blocked meanwhile.
+        drop(documents);
+
+        // Parsing a large Markdown document can take seconds. It runs off the
+        // async runtime, so that the server keeps handling other messages.
+        let result = tokio::task::spawn_blocking(move || {
+            let options = FormatOptions {
+                frontmatter_exclude_keys: &config.frontmatter_exclude_keys,
+            };
+            format::convertible_ranges(&language_id, &text, &options).map(|conversion| {
                 (
-                    format::text_edits(&doc.text, &conversion.ranges),
+                    format::text_edits(&text, &conversion.ranges),
                     conversion.warnings,
                 )
-            });
-        // Release the lock before awaiting the client, so that document
-        // updates are not blocked while the log message is being sent.
-        drop(documents);
+            })
+        })
+        .await
+        .unwrap_or_else(|error| Err(format!("formatting failed: {error}")));
 
         match result {
             Ok((edits, warnings)) => {

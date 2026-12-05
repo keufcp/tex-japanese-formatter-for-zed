@@ -82,14 +82,30 @@ impl Client {
     }
 
     fn request(&mut self, method: &str, params: Value) -> Value {
+        let id = self.send_request(method, params);
+        loop {
+            let response = self.next_response();
+            if response["id"] == json!(id) {
+                return response["result"].clone();
+            }
+        }
+    }
+
+    /// Sends a request without waiting for the response, and returns its id.
+    fn send_request(&mut self, method: &str, params: Value) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
         self.send(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
+        id
+    }
+
+    /// Waits for the next response to one of our requests.
+    fn next_response(&mut self) -> Value {
         loop {
             let message = self.receive();
-            if message.get("id") == Some(&json!(id)) {
+            if message.get("id").is_some() && message.get("method").is_none() {
                 assert!(message.get("error").is_none(), "error: {message}");
-                return message["result"].clone();
+                return message;
             }
             self.notifications.push(message);
         }
@@ -145,15 +161,16 @@ impl Client {
     }
 
     fn format(&mut self, uri: &str) -> Vec<Value> {
-        let result = self.request(
-            "textDocument/formatting",
-            json!({
-                "textDocument": { "uri": uri },
-                "options": { "tabSize": 4, "insertSpaces": true }
-            }),
-        );
+        let result = self.request("textDocument/formatting", formatting_params(uri));
         result.as_array().cloned().unwrap_or_default()
     }
+}
+
+fn formatting_params(uri: &str) -> Value {
+    json!({
+        "textDocument": { "uri": uri },
+        "options": { "tabSize": 4, "insertSpaces": true }
+    })
 }
 
 /// Reads one LSP message, or returns `None` when the output is closed.
@@ -440,6 +457,35 @@ fn formats_deeply_nested_document() {
         apply(&text, &client.format("file:///deep.md")),
         format!("{quote} 引用，\n")
     );
+}
+
+#[test]
+fn other_requests_are_handled_while_formatting() {
+    let mut client = Client::start(json!({ "targetLanguages": ["markdown", "latex"] }));
+    // A document that takes a few seconds to parse.
+    let quote = ">".repeat(20_000);
+    let slow = format!("{quote} 引用、\n");
+    client.open("file:///slow.md", "markdown", &slow);
+    let tex = "本文、です。\n";
+    client.open("file:///doc.tex", "latex", tex);
+
+    let slow_id = client.send_request(
+        "textDocument/formatting",
+        formatting_params("file:///slow.md"),
+    );
+    let tex_id = client.send_request(
+        "textDocument/formatting",
+        formatting_params("file:///doc.tex"),
+    );
+    // The later request is answered while the first is still being parsed.
+    let first = client.next_response();
+    assert_eq!(first["id"], json!(tex_id));
+    let edits = first["result"].as_array().cloned().unwrap();
+    assert_eq!(apply(tex, &edits), "本文，です．\n");
+    let second = client.next_response();
+    assert_eq!(second["id"], json!(slow_id));
+    let edits = second["result"].as_array().cloned().unwrap();
+    assert_eq!(apply(&slow, &edits), format!("{quote} 引用，\n"));
 }
 
 #[test]
