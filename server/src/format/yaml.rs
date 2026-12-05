@@ -83,17 +83,21 @@ pub fn value_ranges(source: &str, exclude_keys: &[String]) -> Vec<Range<usize>> 
     ranges
 }
 
-/// The span of a scalar may include its anchor (`&name`), its tag (`!tag`)
-/// and, for block scalars, the header line (`|` or `>` with a comment).
-/// Returns where the actual content begins.
+/// The span of a scalar may include its anchor (`&name`), its tag (`!tag`),
+/// comments after them and, for block scalars, the header line (`|` or `>`
+/// with a comment). Returns where the actual content begins.
 fn scalar_content_start(source: &str, start: usize, end: usize, style: ScalarStyle) -> usize {
     let mut position = start;
     loop {
         let rest = &source[position..end];
-        if !rest.starts_with(['&', '!']) {
+        let token_end = if rest.starts_with(['&', '!']) {
+            rest.find(char::is_whitespace).unwrap_or(rest.len())
+        } else if position > start && rest.starts_with('#') {
+            // A comment after an anchor or a tag runs to the end of the line.
+            rest.find('\n').unwrap_or(rest.len())
+        } else {
             break;
-        }
-        let token_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        };
         let after = &rest[token_end..];
         let content = after.trim_start_matches([' ', '\t', '\r', '\n']);
         position += token_end + (after.len() - content.len());
@@ -241,6 +245,31 @@ mod tests {
     fn anchors_and_tags_are_untouched() {
         let source = "a: &錨、 値、\nb: *錨、\nc: !!str 値、\nd: &x !t 値、\ne: &y | # 注、\n  本、\nf: &z\n  値、\n";
         let expected = "a: &錨、 値，\nb: *錨、\nc: !!str 値，\nd: &x !t 値，\ne: &y | # 注、\n  本，\nf: &z\n  値，\n";
+        assert_eq!(convert(source, &[]), expected);
+    }
+
+    #[test]
+    fn comments_after_anchors_and_tags_are_untouched() {
+        let source = concat!(
+            "a: &x # 注、\n  値、\n",
+            "b: !!str # 注、\n  値、\n",
+            "c: &y\n  # 注、\n\n  # 注。\n  値、\n",
+            "d: &z !t # 注、\n  # 注、\n  値、\n",
+            "e: &w # 注、\n  | # 注、\n  本、\n",
+            "f: &v # 注、\n  \"引用、\" # 注、\n",
+            "g: &u # 注、\n",
+            "h: 値、\n",
+        );
+        let expected = concat!(
+            "a: &x # 注、\n  値，\n",
+            "b: !!str # 注、\n  値，\n",
+            "c: &y\n  # 注、\n\n  # 注。\n  値，\n",
+            "d: &z !t # 注、\n  # 注、\n  値，\n",
+            "e: &w # 注、\n  | # 注、\n  本，\n",
+            "f: &v # 注、\n  \"引用，\" # 注、\n",
+            "g: &u # 注、\n",
+            "h: 値，\n",
+        );
         assert_eq!(convert(source, &[]), expected);
     }
 

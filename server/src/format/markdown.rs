@@ -608,6 +608,14 @@ mod tests {
     }
 
     #[test]
+    fn frontmatter_comments_after_anchors_are_untouched() {
+        let input = "---\na: &x # 注、\n  値、\nb: !!str # 注、\n  値、\n---\n\n本文、\n";
+        let expected = "---\na: &x # 注、\n  値，\nb: !!str # 注、\n  値，\n---\n\n本文，\n";
+        assert_eq!(md(input), expected);
+        assert_eq!(mdx(input), expected);
+    }
+
+    #[test]
     fn frontmatter_excluded_keys() {
         let input = "---\ntitle: 題、\nslug: 題、\n---\n本文、\n";
         let output = format("mdx", input, &["slug"]).unwrap();
