@@ -2,6 +2,7 @@
 //! are converted. Code, math, HTML, ESM, expressions, JSX attributes and URLs
 //! are left untouched.
 
+use std::collections::HashMap;
 use std::ops::Range;
 
 use markdown::mdast::{Node, ReferenceKind};
@@ -426,55 +427,56 @@ fn has_unquoted_angle_bracket(inner: &str) -> bool {
 /// is ignored, so that a missing or misplaced closing tag does not hide the
 /// rest of the text.
 fn collect(root: &Node, text: &str, ranges: &mut Vec<Range<usize>>) {
-    // Each entry is a list of siblings and the index of the next one to visit.
-    let mut stack = vec![(std::slice::from_ref(root), 0)];
+    // Each entry is a list of siblings, the closing tags of code elements
+    // among them, and the index of the next one to visit.
+    let mut stack = vec![(std::slice::from_ref(root), HashMap::new(), 0)];
     while let Some(top) = stack.last_mut() {
-        let (siblings, index) = *top;
-        let Some(node) = siblings.get(index) else {
+        let (siblings, closes, index) = top;
+        let Some(node) = siblings.get(*index) else {
             stack.pop();
             continue;
         };
-        if let Some(close) = matching_code_close(siblings, index) {
-            top.1 = close + 1;
+        if let Some(&close) = closes.get(index) {
+            *index = close + 1;
             continue;
         }
-        top.1 = index + 1;
+        *index += 1;
         if let Some(children) = visit(node, text, ranges) {
-            stack.push((children, 0));
+            stack.push((children, code_closes(children), 0));
         }
     }
 }
 
-/// If `children[index]` is the opening tag of a code element and a later
-/// sibling is its closing tag, returns the index of the closing tag.
-fn matching_code_close(children: &[Node], index: usize) -> Option<usize> {
-    let (name, closing) = code_tag(&children[index])?;
-    if closing {
-        return None;
-    }
-    let mut depth = 0usize;
-    for (offset, child) in children[index + 1..].iter().enumerate() {
-        match code_tag(child) {
-            Some((other, false)) if other == name => depth += 1,
-            Some((other, true)) if other == name => {
-                if depth == 0 {
-                    return Some(index + 1 + offset);
-                }
-                depth -= 1;
-            }
-            _ => {}
+/// Maps the index of each opening tag of a code element among `siblings` to
+/// the index of its closing tag. Tags are matched by name, nested ones
+/// included, in one pass so that many unclosed tags do not take quadratic
+/// time.
+fn code_closes(siblings: &[Node]) -> HashMap<usize, usize> {
+    let mut closes = HashMap::new();
+    // The unclosed opening tags of each code element, innermost last.
+    let mut open: [Vec<usize>; CODE_ELEMENTS.len()] = Default::default();
+    for (index, sibling) in siblings.iter().enumerate() {
+        let Some((element, closing)) = code_tag(sibling) else {
+            continue;
+        };
+        if !closing {
+            open[element].push(index);
+        } else if let Some(opening) = open[element].pop() {
+            closes.insert(opening, index);
         }
     }
-    None
+    closes
 }
 
-/// The tag name and whether it is a closing tag, for an HTML node that is a
-/// single tag of a code element.
-fn code_tag(node: &Node) -> Option<(String, bool)> {
+/// The index of the element in `CODE_ELEMENTS` and whether it is a closing
+/// tag, for an HTML node that is a single tag of a code element.
+fn code_tag(node: &Node) -> Option<(usize, bool)> {
     let Node::Html(html) = node else {
         return None;
     };
-    html_tag(&html.value).filter(|(name, _)| is_code_element(name))
+    let (name, closing) = html_tag(&html.value)?;
+    let element = CODE_ELEMENTS.iter().position(|&code| code == name)?;
+    Some((element, closing))
 }
 
 /// Adds the range of a text node, and returns the children to visit next.
@@ -751,6 +753,26 @@ mod tests {
             "<code>\n\n</code>\n\n本文，\n",
         );
         assert_eq!(md(input), expected);
+    }
+
+    #[test]
+    fn code_elements_overlapping_others_are_matched_by_name() {
+        // `</kbd>` closes a tag that is skipped with the `<code>` element.
+        assert_eq!(
+            md("前<code>a、<kbd>b、</code>c、</kbd>後、\n"),
+            "前<code>a、<kbd>b、</code>c，</kbd>後，\n"
+        );
+    }
+
+    #[test]
+    fn many_unclosed_code_elements_take_linear_time() {
+        // Matching each opening tag by scanning the later siblings took
+        // seconds here, and minutes in debug builds.
+        let unclosed = "前<code>".repeat(20_000);
+        assert_eq!(
+            md(&format!("{unclosed}<code>a、</code>本文、\n")),
+            format!("{unclosed}<code>a、</code>本文，\n")
+        );
     }
 
     #[test]
