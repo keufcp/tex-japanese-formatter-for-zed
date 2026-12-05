@@ -100,15 +100,19 @@ fn esm_signal(source: &str) -> MdxSignal {
 /// markdown-rs calls this at each `}`. If the `}` is inside a string, a
 /// comment or nested braces, `Eof` asks it to read on to the next `}`.
 fn expression_signal(value: &str, kind: &MdxExpressionKind) -> MdxSignal {
-    let (prefix, suffix) = match kind {
-        // `{...props}` in a tag is a spread, as in an object literal.
-        MdxExpressionKind::AttributeExpression => ("({", "})"),
-        MdxExpressionKind::Expression | MdxExpressionKind::AttributeValueExpression => {
-            if is_empty_code(value) {
-                return MdxSignal::Ok;
-            }
-            ("", "")
+    // `{...props}` in a tag is a spread, as in an object literal. markdown-rs
+    // 1.0.0 passes a spread on a later line of an inline tag, as in
+    // `本文<A\n  {...props} />`, as a plain expression, so a spread is also
+    // told by its `...`.
+    let spread =
+        matches!(kind, MdxExpressionKind::AttributeExpression) || starts_with_spread(value);
+    let (prefix, suffix) = if spread {
+        ("({", "})")
+    } else {
+        if is_empty_code(value) {
+            return MdxSignal::Ok;
         }
+        ("", "")
     };
     let source = format!("{prefix}{value}{suffix}");
     let allocator = Allocator::default();
@@ -122,10 +126,29 @@ fn expression_signal(value: &str, kind: &MdxExpressionKind) -> MdxSignal {
         prefix.len() + value.trim_end().len(),
         prefix.len(),
         Code::Expression {
-            closing_brace: matches!(kind, MdxExpressionKind::AttributeExpression)
-                .then(|| prefix.len() + value.len()),
+            closing_brace: spread.then(|| prefix.len() + value.len()),
         },
     )
+}
+
+/// Whether the code starts with `...`, after whitespace and comments.
+fn starts_with_spread(value: &str) -> bool {
+    let mut rest = value;
+    loop {
+        rest = rest.trim_start();
+        if let Some(comment) = rest.strip_prefix("//") {
+            rest = comment
+                .split_once(['\n', '\r'])
+                .map_or("", |(_, after)| after);
+        } else if let Some(comment) = rest.strip_prefix("/*") {
+            let Some((_, after)) = comment.split_once("*/") else {
+                return false;
+            };
+            rest = after;
+        } else {
+            return rest.starts_with("...");
+        }
+    }
 }
 
 /// Whether the code has only whitespace and comments, as in `{/* note */}`.
@@ -937,6 +960,44 @@ mod tests {
         assert!(error.contains(" 3:6: "), "{error}");
         let error = format("mdx", "<A {...} />本文、\n\n次。\n", &[]).unwrap_err();
         assert!(error.contains(" 1:8: "), "{error}");
+    }
+
+    #[test]
+    fn spreads_are_told_by_their_dots() {
+        use super::starts_with_spread;
+        for value in [
+            "...c",
+            "  ...c",
+            "/* 注 */ ...c",
+            "// 注\n...c",
+            "/**/...{a: 1",
+        ] {
+            assert!(starts_with_spread(value), "{value}");
+        }
+        for value in ["c", "a ...c", "/* ...c */ c", "// ...c", "/* ...c", "'...'"] {
+            assert!(!starts_with_spread(value), "{value}");
+        }
+    }
+
+    #[test]
+    fn mdx_spreads_on_later_lines_of_inline_tags() {
+        // markdown-rs passes these spreads as plain expressions.
+        for input in [
+            "本文、<A\n  {...c}\n/>です。\n",
+            "本文、<A b={x}\n  {...c} />です。\n",
+            "本文、<A\n  {/* 注 */ ...{d: {e: '}、'}}} />です。\n",
+            "- 本文、<A\n  {...c} />です。\n",
+            "> 本文、<A\n> {...c} />です。\n",
+            "<B>\n  本文、<A\n    {...c} />です。\n</B>\n",
+        ] {
+            let expected = input.replace('、', "，").replace('。', "．");
+            // The string in the attribute is not converted.
+            let expected = expected.replace("'}，'", "'}、'");
+            assert_eq!(mdx(input), expected, "{input}");
+        }
+        let error = format("mdx", "本文、<A\n  {...}\n/>です。\n", &[]).unwrap_err();
+        // At the `}`.
+        assert!(error.contains(" 2:7: "), "{error}");
     }
 
     #[test]
