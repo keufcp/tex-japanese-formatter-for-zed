@@ -103,7 +103,7 @@ fn scalar_content_start(source: &str, start: usize, end: usize, style: ScalarSty
             rest.find(char::is_whitespace).unwrap_or(rest.len())
         } else if position > start && rest.starts_with('#') {
             // A comment after an anchor or a tag runs to the end of the line.
-            rest.find('\n').unwrap_or(rest.len())
+            line_break(rest).map_or(rest.len(), |(index, _)| index)
         } else {
             break;
         };
@@ -113,13 +113,24 @@ fn scalar_content_start(source: &str, start: usize, end: usize, style: ScalarSty
     }
 
     if matches!(style, ScalarStyle::Literal | ScalarStyle::Folded) {
-        if let Some(newline) = source[position..end].find('\n') {
-            position += newline + 1;
+        if let Some((index, len)) = line_break(&source[position..end]) {
+            position += index + len;
         } else {
             position = end;
         }
     }
     position
+}
+
+/// The position and length of the first line break: `\r\n`, `\n` or `\r`.
+pub(super) fn line_break(text: &str) -> Option<(usize, usize)> {
+    let index = text.find(['\r', '\n'])?;
+    let len = if text[index..].starts_with("\r\n") {
+        2
+    } else {
+        1
+    };
+    Some((index, len))
 }
 
 /// The span of a quoted scalar may extend to a comment on the same line
@@ -255,6 +266,36 @@ mod tests {
         let source = "a: &錨、 値、\nb: *錨、\nc: !!str 値、\nd: &x !t 値、\ne: &y | # 注、\n  本、\nf: &z\n  値、\n";
         let expected = "a: &錨、 値，\nb: *錨、\nc: !!str 値，\nd: &x !t 値，\ne: &y | # 注、\n  本，\nf: &z\n  値，\n";
         assert_eq!(convert(source, &[]), expected);
+    }
+
+    #[test]
+    fn block_scalars_and_anchor_comments_with_any_line_breaks() {
+        let source = concat!(
+            "a: |\n  本、\n",
+            "b: >- # 注、\n  本。\n  二。\n",
+            "c: &x # 注、\n  値、\n",
+            "d: &y # 注、\n  | # 注、\n  本、\n",
+        );
+        let expected = concat!(
+            "a: |\n  本，\n",
+            "b: >- # 注、\n  本．\n  二．\n",
+            "c: &x # 注、\n  値，\n",
+            "d: &y # 注、\n  | # 注、\n  本，\n",
+        );
+        for line_break in ["\n", "\r\n", "\r"] {
+            let source = source.replace('\n', line_break);
+            let expected = expected.replace('\n', line_break);
+            assert_eq!(convert(&source, &[]), expected, "{line_break:?}");
+        }
+    }
+
+    #[test]
+    fn line_breaks() {
+        assert_eq!(line_break("ab\r\ncd"), Some((2, 2)));
+        assert_eq!(line_break("ab\rcd"), Some((2, 1)));
+        assert_eq!(line_break("ab\ncd"), Some((2, 1)));
+        assert_eq!(line_break("\r"), Some((0, 1)));
+        assert_eq!(line_break("abc"), None);
     }
 
     #[test]

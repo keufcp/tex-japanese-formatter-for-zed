@@ -343,13 +343,8 @@ fn frontmatter_ranges(
 ) -> Result<Vec<Range<usize>>, String> {
     // Lines may end with `\r\n`, `\n` or a lone `\r`.
     let block = &text[range.clone()];
-    let Some(first_break) = block.find(['\r', '\n']) else {
+    let Some((first_break, break_len)) = yaml::line_break(block) else {
         return Ok(Vec::new());
-    };
-    let break_len = if block[first_break..].starts_with("\r\n") {
-        2
-    } else {
-        1
     };
     let body_start = range.start + first_break + break_len;
     let body_end = text[..range.end]
@@ -922,6 +917,12 @@ mod tests {
         let input = "---\r\na: x、\rb: y、\n---\n本文、\n";
         let expected = "---\r\na: x，\rb: y，\n---\n本文，\n";
         assert_eq!(md(input), expected);
+        // Block scalars and comments after anchors (reported in review).
+        let input = "---\rc: |\r  本、\rd: >-\r  本、\r  二。\ra: &x # 注、\r  値、\r---\r本文、\r";
+        let expected =
+            "---\rc: |\r  本，\rd: >-\r  本，\r  二．\ra: &x # 注、\r  値，\r---\r本文，\r";
+        assert_eq!(md(input), expected);
+        assert_eq!(mdx(input), expected);
     }
 
     #[test]
