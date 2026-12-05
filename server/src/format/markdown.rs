@@ -159,31 +159,57 @@ fn has_unquoted_angle_bracket(inner: &str) -> bool {
 }
 
 /// Collects the children of a node. In Markdown, inline HTML is not a tree:
-/// `<code>a</code>` is three siblings. Siblings between the opening and the
-/// closing tag of a code element are skipped.
+/// `<code>a</code>` is three siblings. Siblings from the opening to the
+/// closing tag of a code element are skipped. An opening tag without a
+/// closing tag among the later siblings is ignored, so that a missing or
+/// misplaced closing tag does not hide the rest of the text.
 fn collect_children(
     children: &[Node],
     text: &str,
     options: &FormatOptions,
     ranges: &mut Vec<Range<usize>>,
 ) {
-    let mut open_code_elements = 0usize;
-    for child in children {
-        if let Node::Html(html) = child
-            && let Some((name, closing)) = html_tag(&html.value)
-            && is_code_element(&name)
-        {
-            if closing {
-                open_code_elements = open_code_elements.saturating_sub(1);
-            } else {
-                open_code_elements += 1;
-            }
+    let mut index = 0;
+    while index < children.len() {
+        if let Some(close) = matching_code_close(children, index) {
+            index = close + 1;
             continue;
         }
-        if open_code_elements == 0 {
-            collect(child, text, options, ranges);
+        collect(&children[index], text, options, ranges);
+        index += 1;
+    }
+}
+
+/// If `children[index]` is the opening tag of a code element and a later
+/// sibling is its closing tag, returns the index of the closing tag.
+fn matching_code_close(children: &[Node], index: usize) -> Option<usize> {
+    let (name, closing) = code_tag(&children[index])?;
+    if closing {
+        return None;
+    }
+    let mut depth = 0usize;
+    for (offset, child) in children[index + 1..].iter().enumerate() {
+        match code_tag(child) {
+            Some((other, false)) if other == name => depth += 1,
+            Some((other, true)) if other == name => {
+                if depth == 0 {
+                    return Some(index + 1 + offset);
+                }
+                depth -= 1;
+            }
+            _ => {}
         }
     }
+    None
+}
+
+/// The tag name and whether it is a closing tag, for an HTML node that is a
+/// single tag of a code element.
+fn code_tag(node: &Node) -> Option<(String, bool)> {
+    let Node::Html(html) = node else {
+        return None;
+    };
+    html_tag(&html.value).filter(|(name, _)| is_code_element(name))
 }
 
 fn collect(node: &Node, text: &str, options: &FormatOptions, ranges: &mut Vec<Range<usize>>) {
@@ -403,6 +429,38 @@ mod tests {
             "> <pre>x</pre>\n>\n> 引用，です．\n\n",
             "- <pre>x</pre>\n\n  項目，です．\n\n",
             "外，\n",
+        );
+        assert_eq!(md(input), expected);
+    }
+
+    #[test]
+    fn unclosed_code_elements_do_not_hide_later_text() {
+        // The closing tag is in a later paragraph, is missing, or is inside
+        // emphasis: none of them is a sibling of the opening tag.
+        assert_eq!(
+            md("<code>\n\n例、</code>\n\n後半、です。\n"),
+            "<code>\n\n例，</code>\n\n後半，です．\n"
+        );
+        assert_eq!(md("<kbd>\n\n本文、です。\n"), "<kbd>\n\n本文，です．\n");
+        assert_eq!(
+            md("<code>a *b、</code>* c、\n"),
+            "<code>a *b，</code>* c，\n"
+        );
+        assert_eq!(md("前、</code>後、\n"), "前，</code>後，\n");
+    }
+
+    #[test]
+    fn code_elements_are_matched_by_name_and_depth() {
+        let input = concat!(
+            "<code>a、<code>b、</code>c、</code>後、\n\n",
+            // At the start of a line, `<pre` would begin an HTML block.
+            "前<pre>a、<code>b、</code>c、</pre>後、\n\n",
+            "<code>\n\n</code>\n\n本文、\n",
+        );
+        let expected = concat!(
+            "<code>a、<code>b、</code>c、</code>後，\n\n",
+            "前<pre>a、<code>b、</code>c、</pre>後，\n\n",
+            "<code>\n\n</code>\n\n本文，\n",
         );
         assert_eq!(md(input), expected);
     }
