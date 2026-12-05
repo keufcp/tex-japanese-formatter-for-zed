@@ -99,12 +99,19 @@ impl Client {
         id
     }
 
-    /// Waits for the next response to one of our requests.
+    /// Waits for the next successful response to one of our requests.
     fn next_response(&mut self) -> Value {
+        let message = self.next_reply();
+        assert!(message.get("error").is_none(), "error: {message}");
+        message
+    }
+
+    /// Waits for the next response to one of our requests, which may be an
+    /// error.
+    fn next_reply(&mut self) -> Value {
         loop {
             let message = self.receive();
             if message.get("id").is_some() && message.get("method").is_none() {
-                assert!(message.get("error").is_none(), "error: {message}");
                 return message;
             }
             self.notifications.push(message);
@@ -507,9 +514,12 @@ fn document_being_formatted_is_not_formatted_again() {
             formatting_params("file:///slow.md"),
         ),
     ];
-    // One of them is answered at once with no edits, the other after parsing.
-    let skipped = client.next_response();
-    assert_eq!(skipped["result"], json!([]));
+    // One of them fails at once with `RequestFailed`, the other is answered
+    // after parsing.
+    let skipped = client.next_reply();
+    assert_eq!(skipped["error"]["code"], json!(-32803), "{skipped}");
+    let message = skipped["error"]["message"].as_str().unwrap();
+    assert!(message.contains("still formatting it"), "{message}");
     let formatted = client.next_response();
     assert_ne!(skipped["id"], formatted["id"]);
     assert!(
@@ -518,8 +528,6 @@ fn document_being_formatted_is_not_formatted_again() {
     );
     let edits = formatted["result"].as_array().cloned().unwrap();
     assert_eq!(apply(&text, &edits), expected);
-    let warning = client.expect_warning();
-    assert!(warning.contains("still formatting it"), "{warning}");
 
     // Once the parse has ended, the document is formatted again.
     assert_eq!(apply(&text, &client.format("file:///slow.md")), expected);
@@ -544,18 +552,12 @@ fn cancelled_formatting_counts_until_its_parse_ends() {
         formatting_params("file:///slow.md"),
     );
 
-    let mut responses = Vec::new();
-    while responses.len() < 2 {
-        let message = client.receive();
-        if message.get("id").is_some() && message.get("method").is_none() {
-            responses.push(message);
-        }
-    }
+    let responses = [client.next_reply(), client.next_reply()];
     let response = |id: u64| responses.iter().find(|r| r["id"] == json!(id)).unwrap();
     // `RequestCancelled`.
     assert_eq!(response(cancelled)["error"]["code"], json!(-32800));
-    // The parse of the cancelled request is still running.
-    assert_eq!(response(later)["result"], json!([]));
+    // The parse of the cancelled request is still running: `RequestFailed`.
+    assert_eq!(response(later)["error"]["code"], json!(-32803));
 }
 
 #[test]

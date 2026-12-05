@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use config::FormatterConfig;
 use format::FormatOptions;
 use tokio::sync::RwLock;
-use tower_lsp::jsonrpc::Result;
+use tower_lsp::jsonrpc::{Error, ErrorCode, Result};
 use tower_lsp::lsp_types::*;
 use tower_lsp::{Client, LanguageServer, LspService, Server};
 
@@ -24,6 +24,9 @@ struct Backend {
     documents: RwLock<HashMap<Url, DocumentState>>,
     parsing: Parsing,
 }
+
+/// `RequestFailed` of LSP 3.17, which tower-lsp 0.20 does not define.
+const REQUEST_FAILED: ErrorCode = ErrorCode::ServerError(-32803);
 
 /// The documents being formatted. A parse cannot be stopped, and it runs to
 /// the end even if its request is cancelled, so a document stays here until
@@ -173,18 +176,19 @@ impl LanguageServer for Backend {
         // Parsing a large Markdown document can take seconds. Without this
         // check, each save would start another parse while earlier ones still
         // run, and requests waiting for them would fill the few slots in
-        // which tower-lsp handles messages (4 by default).
+        // which tower-lsp handles messages (4 by default). A skipped request
+        // fails rather than returning no edits, so that the client can tell
+        // that the document was not formatted.
         let uri = &params.text_document.uri;
         let Some(guard) = ParsingGuard::new(&self.parsing, uri) else {
-            self.client
-                .log_message(
-                    MessageType::WARNING,
-                    format!(
-                        "{uri}: skipped formatting, still formatting it for an earlier request"
-                    ),
+            return Err(Error {
+                code: REQUEST_FAILED,
+                message: format!(
+                    "{uri}: skipped formatting, still formatting it for an earlier request"
                 )
-                .await;
-            return Ok(Some(Vec::new()));
+                .into(),
+                data: None,
+            });
         };
         // The parse runs off the async runtime, so that the server keeps
         // handling other messages.
