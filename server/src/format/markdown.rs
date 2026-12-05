@@ -119,10 +119,11 @@ fn is_code_element(name: &str) -> bool {
 
 /// For an inline HTML tag such as `<code class="x">` or `</code>`, returns
 /// the lowercase tag name and whether it is a closing tag. Self-closing tags,
-/// comments and other HTML return `None`.
+/// comments and other HTML, including whole HTML blocks such as
+/// `<pre>x</pre>`, return `None`.
 fn html_tag(html: &str) -> Option<(String, bool)> {
     let inner = html.strip_prefix('<')?.strip_suffix('>')?;
-    if inner.ends_with('/') {
+    if inner.ends_with('/') || has_unquoted_angle_bracket(inner) {
         return None;
     }
     let (closing, inner) = match inner.strip_prefix('/') {
@@ -137,6 +138,22 @@ fn html_tag(html: &str) -> Option<(String, bool)> {
         return None;
     }
     Some((name.to_ascii_lowercase(), closing))
+}
+
+/// Whether `<` or `>` appears outside quoted attribute values, i.e. the HTML
+/// is more than a single tag.
+fn has_unquoted_angle_bracket(inner: &str) -> bool {
+    let mut quote = None;
+    for c in inner.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None if c == '<' || c == '>' => return true,
+            None => {}
+        }
+    }
+    false
 }
 
 /// Collects the children of a node. In Markdown, inline HTML is not a tree:
@@ -356,6 +373,35 @@ mod tests {
         assert_eq!(html_tag("<code class=\"x\">"), Some(("code".into(), false)));
         assert_eq!(html_tag("<br/>"), None);
         assert_eq!(html_tag("<!-- c -->"), None);
+        assert_eq!(
+            html_tag("<code title=\"a>b\" data-x='<'>"),
+            Some(("code".into(), false))
+        );
+        assert_eq!(html_tag("<pre>x</pre>"), None);
+        assert_eq!(html_tag("<script>\nlet a = 1;\n</script>"), None);
+    }
+
+    #[test]
+    fn code_html_blocks_do_not_hide_later_text() {
+        let input = concat!(
+            "<pre>x、</pre>\n\n",
+            "本文、です。\n\n",
+            "<pre><code>x、</code></pre>\n\n",
+            "<script>\nlet a = '、';\n</script>\n\n",
+            "> <pre>x</pre>\n>\n> 引用、です。\n\n",
+            "- <pre>x</pre>\n\n  項目、です。\n\n",
+            "外、\n",
+        );
+        let expected = concat!(
+            "<pre>x、</pre>\n\n",
+            "本文，です．\n\n",
+            "<pre><code>x、</code></pre>\n\n",
+            "<script>\nlet a = '、';\n</script>\n\n",
+            "> <pre>x</pre>\n>\n> 引用，です．\n\n",
+            "- <pre>x</pre>\n\n  項目，です．\n\n",
+            "外，\n",
+        );
+        assert_eq!(md(input), expected);
     }
 
     #[test]
