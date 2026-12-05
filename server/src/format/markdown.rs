@@ -130,9 +130,11 @@ fn html_tag(html: &str) -> Option<(String, bool)> {
         Some(rest) => (true, rest),
         None => (false, inner),
     };
+    // CommonMark tag names are `[A-Za-z][A-Za-z0-9-]*`, so `code-note` is
+    // not `code`.
     let name: String = inner
         .chars()
-        .take_while(|c| c.is_ascii_alphanumeric())
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
         .collect();
     if name.is_empty() {
         return None;
@@ -373,6 +375,7 @@ mod tests {
         assert_eq!(html_tag("<code class=\"x\">"), Some(("code".into(), false)));
         assert_eq!(html_tag("<br/>"), None);
         assert_eq!(html_tag("<!-- c -->"), None);
+        assert_eq!(html_tag("<code-note>"), Some(("code-note".into(), false)));
         assert_eq!(
             html_tag("<code title=\"a>b\" data-x='<'>"),
             Some(("code".into(), false))
@@ -402,6 +405,14 @@ mod tests {
             "外，\n",
         );
         assert_eq!(md(input), expected);
+    }
+
+    #[test]
+    fn custom_elements_are_not_code_elements() {
+        assert_eq!(
+            md("前<code-note>注意、です。</code-note>後、\n"),
+            "前<code-note>注意，です．</code-note>後，\n"
+        );
     }
 
     #[test]
