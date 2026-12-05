@@ -10,6 +10,8 @@ struct Client {
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     next_id: u64,
+    /// Messages from the server other than responses to our requests.
+    notifications: Vec<Value>,
 }
 
 impl Client {
@@ -27,6 +29,7 @@ impl Client {
             stdin,
             stdout,
             next_id: 1,
+            notifications: Vec::new(),
         };
 
         client.request(
@@ -80,7 +83,38 @@ impl Client {
                 assert!(message.get("error").is_none(), "error: {message}");
                 return message["result"].clone();
             }
+            self.notifications.push(message);
         }
+    }
+
+    /// Waits for a `window/logMessage` warning and returns its message.
+    /// Server messages are not ordered with responses, so this sends cheap
+    /// requests until the warning arrives, and gives up after a while.
+    fn expect_warning(&mut self) -> String {
+        for _ in 0..100 {
+            let mut warnings = self.take_warnings();
+            if !warnings.is_empty() {
+                assert_eq!(warnings.len(), 1, "{warnings:?}");
+                return warnings.remove(0);
+            }
+            self.format("file:///unknown.tex");
+        }
+        panic!("no warning was logged");
+    }
+
+    /// Removes and returns the `window/logMessage` warnings received so far.
+    /// Messages arrive while waiting for responses to requests.
+    fn take_warnings(&mut self) -> Vec<String> {
+        let (warnings, rest) = std::mem::take(&mut self.notifications)
+            .into_iter()
+            .partition(|message: &Value| {
+                message["method"] == "window/logMessage" && message["params"]["type"] == 2
+            });
+        self.notifications = rest;
+        warnings
+            .iter()
+            .map(|message| message["params"]["message"].as_str().unwrap().to_string())
+            .collect()
     }
 
     fn open(&mut self, uri: &str, language_id: &str, text: &str) {
@@ -226,6 +260,34 @@ fn empty_configuration_keeps_current_settings() {
     );
     // MDX is still a target; the empty object did not reset to LaTeX only.
     assert_eq!(client.format("file:///doc.mdx").len(), 2);
+}
+
+#[test]
+fn invalid_settings_are_reported() {
+    // `frontmatterExcludeKeys` must be an array.
+    let mut client = Client::start(json!({
+        "targetLanguages": ["markdown"],
+        "frontmatterExcludeKeys": "slug"
+    }));
+    // The settings were ignored, so only LaTeX is a target.
+    client.open("file:///doc.md", "markdown", "本文、です。\n");
+    assert!(client.format("file:///doc.md").is_empty());
+    assert!(client.expect_warning().contains("ignored invalid settings"));
+
+    client.notify(
+        "workspace/didChangeConfiguration",
+        json!({ "settings": { "targetLanguages": ["markdown"] } }),
+    );
+    assert_eq!(client.format("file:///doc.md").len(), 2);
+    assert!(client.take_warnings().is_empty());
+
+    client.notify(
+        "workspace/didChangeConfiguration",
+        json!({ "settings": { "enabled": "no", "targetLanguages": ["markdown"] } }),
+    );
+    // The current settings are kept.
+    assert_eq!(client.format("file:///doc.md").len(), 2);
+    assert!(client.expect_warning().contains("ignored invalid settings"));
 }
 
 #[test]

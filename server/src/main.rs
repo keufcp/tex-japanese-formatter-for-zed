@@ -25,8 +25,17 @@ struct Backend {
 
 impl Backend {
     async fn update_config(&self, value: serde_json::Value) {
-        if let Some(parsed) = FormatterConfig::from_value(&value) {
-            *self.config.write().await = parsed;
+        match FormatterConfig::from_value(&value) {
+            Ok(Some(parsed)) => *self.config.write().await = parsed,
+            Ok(None) => {}
+            Err(error) => {
+                self.client
+                    .log_message(
+                        MessageType::WARNING,
+                        format!("ignored invalid settings: {error}"),
+                    )
+                    .await;
+            }
         }
     }
 }
