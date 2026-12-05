@@ -37,17 +37,39 @@ impl FormatterConfig {
     /// reset the current config to the defaults. Returns an error if a known
     /// key has a value of the wrong type.
     pub fn from_value(value: &serde_json::Value) -> Result<Option<Self>, serde_json::Error> {
-        let settings = match value.get("settings") {
-            Some(inner) if inner.is_object() => inner,
-            _ => value,
-        };
-        let Some(object) = settings.as_object() else {
+        let Some(object) = settings_object(value) else {
             return Ok(None);
         };
         if !KNOWN_KEYS.iter().any(|key| object.contains_key(*key)) {
             return Ok(None);
         }
-        serde_json::from_value(settings.clone()).map(Some)
+        serde_json::from_value(serde_json::Value::Object(object.clone())).map(Some)
+    }
+
+    /// The keys of the settings object that are not known settings, such as
+    /// misspelled ones. Serde ignores them when reading the config.
+    pub fn unknown_keys(value: &serde_json::Value) -> Vec<String> {
+        let mut keys: Vec<String> = settings_object(value)
+            .map(|object| {
+                object
+                    .keys()
+                    .filter(|key| !KNOWN_KEYS.contains(&key.as_str()))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        keys.sort();
+        keys
+    }
+}
+
+/// The settings object itself, or the object in its `settings` field.
+fn settings_object(
+    value: &serde_json::Value,
+) -> Option<&serde_json::Map<String, serde_json::Value>> {
+    match value.get("settings") {
+        Some(inner) if inner.is_object() => inner.as_object(),
+        _ => value.as_object(),
     }
 }
 
@@ -88,6 +110,32 @@ mod tests {
             }))
             .is_err()
         );
+    }
+
+    #[test]
+    fn finds_unknown_keys() {
+        // A misspelled key next to the defaults that the extension adds.
+        let value = json!({
+            "settings": {
+                "enabled": true,
+                "targetLanguage": ["markdown"],
+                "targetLanguages": ["latex"],
+                "formatonSave": false
+            }
+        });
+        assert_eq!(
+            FormatterConfig::from_value(&value)
+                .unwrap()
+                .unwrap()
+                .target_languages,
+            vec!["latex"]
+        );
+        assert_eq!(
+            FormatterConfig::unknown_keys(&value),
+            vec!["formatonSave", "targetLanguage"]
+        );
+        assert!(FormatterConfig::unknown_keys(&json!({ "enabled": true })).is_empty());
+        assert!(FormatterConfig::unknown_keys(&json!(null)).is_empty());
     }
 
     #[test]

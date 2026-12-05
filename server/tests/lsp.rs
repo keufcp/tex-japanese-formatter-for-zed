@@ -291,6 +291,37 @@ fn invalid_settings_are_reported() {
 }
 
 #[test]
+fn unknown_settings_are_reported() {
+    // A misspelled key next to the defaults that the extension adds.
+    let mut client = Client::start(json!({
+        "enabled": true,
+        "formatOnSave": true,
+        "targetLanguage": ["markdown"],
+        "targetLanguages": ["latex"],
+        "frontmatterExcludeKeys": []
+    }));
+    // The known keys are applied: Markdown is not a target.
+    client.open("file:///doc.md", "markdown", "本文、です。\n");
+    assert!(client.format("file:///doc.md").is_empty());
+    let warning = client.expect_warning();
+    assert!(
+        warning.contains("ignored unknown settings: targetLanguage"),
+        "{warning}"
+    );
+
+    client.notify(
+        "workspace/didChangeConfiguration",
+        json!({ "settings": { "targetLanguages": ["markdown"], "enable": false } }),
+    );
+    assert_eq!(client.format("file:///doc.md").len(), 2);
+    let warning = client.expect_warning();
+    assert!(
+        warning.contains("ignored unknown settings: enable"),
+        "{warning}"
+    );
+}
+
+#[test]
 fn invalid_mdx_is_left_untouched() {
     let mut client = Client::start(json!({ "targetLanguages": ["mdx"] }));
     client.open("file:///broken.mdx", "mdx", "<Note>\n本文、\n");
