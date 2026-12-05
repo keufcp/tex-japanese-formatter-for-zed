@@ -3,6 +3,7 @@
 //! are left untouched.
 
 use std::ops::Range;
+use std::panic::AssertUnwindSafe;
 
 use markdown::mdast::{Node, ReferenceKind};
 use markdown::{Constructs, MdxExpressionKind, MdxSignal, ParseOptions};
@@ -159,6 +160,24 @@ pub fn convertible_ranges(
     flavor: Flavor,
     options: &FormatOptions,
 ) -> Result<Conversion, String> {
+    // markdown-rs 1.0.0 panics on some unfinished documents, such as a fenced
+    // code block in a list item followed by an ordered list. A panic is
+    // treated as a parse failure, so that the server keeps responding.
+    std::panic::catch_unwind(AssertUnwindSafe(|| analyze(text, flavor, options))).unwrap_or_else(
+        |payload| {
+            let reason = payload
+                .downcast_ref::<&str>()
+                .map(|message| message.to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic".to_string());
+            Err(format!(
+                "failed to parse document: the parser panicked: {reason}"
+            ))
+        },
+    )
+}
+
+fn analyze(text: &str, flavor: Flavor, options: &FormatOptions) -> Result<Conversion, String> {
     let tree = markdown::to_mdast(text, &parse_options(flavor))
         .map_err(|message| format!("failed to parse document: {message}"))?;
 
@@ -821,6 +840,22 @@ mod tests {
             mdx("本文、\n\n    字下げ、です。\n"),
             "本文，\n\n    字下げ，です．\n"
         );
+    }
+
+    #[test]
+    fn parser_panics_are_reported() {
+        // Unfinished documents on which markdown-rs 1.0.0 panics.
+        for text in [
+            "- 項目\n  ```\n  x\n1. 番号、\n",
+            "- ```\n1. 番号\n",
+            "- $$\n1. 番号\n",
+            "---\n\n>",
+        ] {
+            for language in ["markdown", "mdx"] {
+                let error = format(language, text, &[]).unwrap_err();
+                assert!(error.contains("the parser panicked"), "{error}");
+            }
+        }
     }
 
     #[test]

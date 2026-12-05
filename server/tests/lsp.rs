@@ -375,6 +375,31 @@ fn invalid_frontmatter_is_reported() {
 }
 
 #[test]
+fn server_keeps_responding_after_a_parser_panic() {
+    let mut client = Client::start(json!({ "targetLanguages": ["markdown", "latex"] }));
+    // markdown-rs 1.0.0 panics on this unfinished document.
+    let text = "- 項目\n  ```\n  x\n1. 番号、\n";
+    client.open("file:///broken.md", "markdown", text);
+    assert!(client.format("file:///broken.md").is_empty());
+    let warning = client.expect_warning();
+    assert!(warning.contains("the parser panicked"), "{warning}");
+
+    // Other documents are still formatted.
+    let tex = "本文、です。\n";
+    client.open("file:///doc.tex", "latex", tex);
+    assert_eq!(
+        apply(tex, &client.format("file:///doc.tex")),
+        "本文，です．\n"
+    );
+    let markdown = "本文、です。\n";
+    client.open("file:///doc.md", "markdown", markdown);
+    assert_eq!(
+        apply(markdown, &client.format("file:///doc.md")),
+        "本文，です．\n"
+    );
+}
+
+#[test]
 fn invalid_mdx_is_left_untouched() {
     let mut client = Client::start(json!({ "targetLanguages": ["mdx"] }));
     client.open("file:///broken.mdx", "mdx", "<Note>\n本文、\n");
