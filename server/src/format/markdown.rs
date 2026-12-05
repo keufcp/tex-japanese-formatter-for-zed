@@ -5,7 +5,11 @@
 use std::ops::Range;
 
 use markdown::mdast::{Node, ReferenceKind};
-use markdown::{Constructs, ParseOptions};
+use markdown::{Constructs, MdxExpressionKind, MdxSignal, ParseOptions};
+use oxc_allocator::Allocator;
+use oxc_diagnostics::OxcDiagnostic;
+use oxc_parser::Parser;
+use oxc_span::SourceType;
 
 use super::{FormatOptions, yaml};
 
@@ -48,6 +52,10 @@ fn parse_options(flavor: Flavor) -> ParseOptions {
         },
         // ESM is only recognised when a parse function is given.
         mdx_esm_parse: matches!(flavor, Flavor::Mdx).then(|| Box::new(esm_signal) as Box<_>),
+        // Without a parse function, an expression ends at the `}` that
+        // balances the braces, even if it is inside a string or a comment.
+        mdx_expression_parse: matches!(flavor, Flavor::Mdx)
+            .then(|| Box::new(expression_signal) as Box<_>),
         ..ParseOptions::gfm()
     }
 }
@@ -57,19 +65,74 @@ fn parse_options(flavor: Flavor) -> ParseOptions {
 /// markdown-rs calls this at each blank line. If the code ends in the middle
 /// of a statement (e.g. a blank line inside an exported function), `Eof`
 /// asks it to feed more lines.
-fn esm_signal(source: &str) -> markdown::MdxSignal {
-    let allocator = oxc_allocator::Allocator::default();
-    let result = oxc_parser::Parser::new(&allocator, source, oxc_span::SourceType::jsx()).parse();
-    let Some(error) = result.diagnostics.errors().next() else {
-        return markdown::MdxSignal::Ok;
-    };
+fn esm_signal(source: &str) -> MdxSignal {
+    let allocator = Allocator::default();
+    let result = Parser::new(&allocator, source, SourceType::jsx()).parse();
+    signal(
+        result.diagnostics.errors().next(),
+        source.trim_end().len(),
+        0,
+        "esm",
+    )
+}
 
+/// Parses an MDX expression (`{...}` and the expressions of JSX attributes)
+/// with a JavaScript parser.
+///
+/// markdown-rs calls this at each `}`. If the `}` is inside a string, a
+/// comment or nested braces, `Eof` asks it to read on to the next `}`.
+fn expression_signal(value: &str, kind: &MdxExpressionKind) -> MdxSignal {
+    let (prefix, suffix) = match kind {
+        // `{...props}` in a tag is a spread, as in an object literal.
+        MdxExpressionKind::AttributeExpression => ("({", "})"),
+        MdxExpressionKind::Expression | MdxExpressionKind::AttributeValueExpression => {
+            if is_empty_code(value) {
+                return MdxSignal::Ok;
+            }
+            ("", "")
+        }
+    };
+    let source = format!("{prefix}{value}{suffix}");
+    let allocator = Allocator::default();
+    let errors = match Parser::new(&allocator, &source, SourceType::jsx()).parse_expression() {
+        Ok(_) => return MdxSignal::Ok,
+        Err(errors) => errors,
+    };
+    signal(
+        errors.errors().next(),
+        prefix.len() + value.trim_end().len(),
+        prefix.len(),
+        "expression",
+    )
+}
+
+/// Whether the code has only whitespace and comments, as in `{/* note */}`.
+fn is_empty_code(value: &str) -> bool {
+    let allocator = Allocator::default();
+    let result = Parser::new(&allocator, value, SourceType::jsx()).parse();
+    result.diagnostics.is_empty()
+        && result.program.body.is_empty()
+        && result.program.directives.is_empty()
+}
+
+/// Turns the first syntax error of the code into a signal for markdown-rs.
+/// `content_end` is where the code ends in the parsed source, and
+/// `prefix_len` is the length of the text added before the code.
+///
+/// An error that reaches the end of the code means more input is needed:
+/// "Expected `}` but found EOF" points at the end, and an unterminated
+/// string, template literal or comment spans up to it.
+fn signal(
+    error: Option<&OxcDiagnostic>,
+    content_end: usize,
+    prefix_len: usize,
+    rule: &str,
+) -> MdxSignal {
+    let Some(error) = error else {
+        return MdxSignal::Ok;
+    };
     let source_name = Box::new("tex-japanese-formatter".to_string());
-    let rule_id = Box::new("esm".to_string());
-    // An error that reaches the end of the code means more lines are needed:
-    // "Expected `}` but found EOF" points at the end, and an unterminated
-    // template literal or comment spans up to it.
-    let content_end = source.trim_end().len();
+    let rule_id = Box::new(rule.to_string());
     let spans: Vec<(usize, usize)> = error
         .labels
         .iter()
@@ -79,10 +142,15 @@ fn esm_signal(source: &str) -> markdown::MdxSignal {
         })
         .collect();
     if spans.is_empty() || spans.iter().any(|&(_, end)| end >= content_end) {
-        markdown::MdxSignal::Eof(error.message.to_string(), source_name, rule_id)
+        MdxSignal::Eof(error.message.to_string(), source_name, rule_id)
     } else {
         let offset = spans.iter().map(|&(start, _)| start).min().unwrap_or(0);
-        markdown::MdxSignal::Error(error.message.to_string(), offset, source_name, rule_id)
+        MdxSignal::Error(
+            error.message.to_string(),
+            offset.saturating_sub(prefix_len),
+            source_name,
+            rule_id,
+        )
     }
 }
 
@@ -593,6 +661,83 @@ mod tests {
 
         // Invalid code before the end.
         assert_eq!(kind("export const = 1\nexport const a = 2"), "error");
+    }
+
+    #[test]
+    fn mdx_expressions_with_braces_in_strings_and_comments() {
+        // A `}` or `{` in a string or a comment does not end the expression.
+        let input = concat!(
+            "本文{'}、'}です。\n\n",
+            "本文{/* } 、 */}です。\n\n",
+            "{'{'}\n\n",
+            "<A b={\"}、\"} c={`{、`} {...{d: '}、'}} />本文、\n\n",
+            "{/* 注、 */}\n\n",
+            "{`、${ {a: '}'}.a }`}後、\n",
+        );
+        let expected = concat!(
+            "本文{'}、'}です．\n\n",
+            "本文{/* } 、 */}です．\n\n",
+            "{'{'}\n\n",
+            "<A b={\"}、\"} c={`{、`} {...{d: '}、'}} />本文，\n\n",
+            "{/* 注、 */}\n\n",
+            "{`、${ {a: '}'}.a }`}後，\n",
+        );
+        assert_eq!(mdx(input), expected);
+    }
+
+    #[test]
+    fn mdx_invalid_expressions_are_reported() {
+        assert!(format("mdx", "本文{1 2}、\n", &[]).is_err());
+        assert!(format("mdx", "本文{'、\n", &[]).is_err());
+    }
+
+    #[test]
+    fn expression_signals() {
+        use super::expression_signal;
+        use markdown::{MdxExpressionKind, MdxSignal};
+
+        let kind = |source: &str, kind: MdxExpressionKind| match expression_signal(source, &kind) {
+            MdxSignal::Ok => "ok",
+            MdxSignal::Eof(..) => "eof",
+            MdxSignal::Error(..) => "error",
+        };
+        let expression = MdxExpressionKind::Expression;
+        let value = MdxExpressionKind::AttributeValueExpression;
+        let spread = MdxExpressionKind::AttributeExpression;
+
+        for (source, k) in [
+            ("a", &expression),
+            ("", &expression),
+            ("  ", &expression),
+            ("/* c */", &expression),
+            ("// c\n", &expression),
+            ("'}'", &expression),
+            ("a, b", &expression),
+            ("<b>{x}</b>", &expression),
+            ("1 + 2", &value),
+            ("...props", &spread),
+            (" ...props ", &spread),
+        ] {
+            assert_eq!(kind(source, k.clone()), "ok", "{source}");
+        }
+        for (source, k) in [
+            ("'", &expression),
+            ("/* }", &expression),
+            ("`${a", &expression),
+            ("{a: 1", &expression),
+            ("<b>{x", &expression),
+            ("a +", &expression),
+            ("\"", &value),
+            ("...{a: '", &spread),
+            // An unexpected last token also reaches the end. The document
+            // still fails when no later `}` completes the expression.
+            ("1 2", &expression),
+        ] {
+            assert_eq!(kind(source, k.clone()), "eof", "{source}");
+        }
+        // Invalid code before the end.
+        assert_eq!(kind("1 2 3", expression.clone()), "error");
+        assert_eq!(kind("a b c", spread.clone()), "error");
     }
 
     #[test]
