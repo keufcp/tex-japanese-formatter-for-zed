@@ -19,7 +19,8 @@
 - 数式（`$...$`，`$$...$$`）
 - URL（リンク先，自動リンク）
 - 画像の代替テキスト，リンクの title
-- HTML（Markdown のみ）
+- HTML のタグと HTML ブロック（Markdown のみ）
+- コード系の要素（`code`，`kbd`，`samp`，`pre`，`script`，`style`）の中身
 - `import` / `export` 文，`{式}`，JSX の属性値（MDX のみ）
 - frontmatter のキーとコメント，TOML の frontmatter（`+++`）
 
