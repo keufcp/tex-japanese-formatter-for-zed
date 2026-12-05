@@ -305,21 +305,40 @@ fn signal(
 /// million levels, deeper than markdown-rs can parse in practical time: its
 /// time grows with the square of the depth, and 80,000 levels take minutes.
 /// Only the pages in use take memory.
-const PARSER_STACK_SIZE: usize = 256 << 20;
+///
+/// Where the system counts the whole stack as committed memory, such as Linux
+/// with `vm.overcommit_memory=2`, the thread may fail to start. Then a 16 MiB
+/// stack is tried, which lasts for about 50,000 levels.
+const PARSER_STACK_SIZES: [usize; 2] = [256 << 20, 16 << 20];
 
 pub fn convertible_ranges(
     text: &str,
     flavor: Flavor,
     options: &FormatOptions,
 ) -> Result<Conversion, String> {
+    run_on_parser_thread(&PARSER_STACK_SIZES, || analyze(text, flavor, options))
+}
+
+/// Runs `parse` on a thread with the first of `stack_sizes` that it can start
+/// with.
+fn run_on_parser_thread<T: Send>(
+    stack_sizes: &[usize],
+    parse: impl Fn() -> Result<T, String> + Sync,
+) -> Result<T, String> {
     std::thread::scope(|scope| {
-        let parser = std::thread::Builder::new()
-            .name("markdown-parser".to_string())
-            .stack_size(PARSER_STACK_SIZE)
-            .spawn_scoped(scope, || analyze(text, flavor, options))
-            .map_err(|error| {
-                format!("failed to parse document: could not start the parser thread: {error}")
-            })?;
+        let mut spawn_error = None;
+        let parser = stack_sizes.iter().find_map(|&stack_size| {
+            std::thread::Builder::new()
+                .name("markdown-parser".to_string())
+                .stack_size(stack_size)
+                .spawn_scoped(scope, &parse)
+                .map_err(|error| spawn_error = Some(error))
+                .ok()
+        });
+        let parser = parser.ok_or_else(|| {
+            let error = spawn_error.map_or_else(|| "no stack size".to_string(), |e| e.to_string());
+            format!("failed to parse document: could not start the parser thread: {error}")
+        })?;
         // markdown-rs 1.0.0 panics on some unfinished documents, such as a
         // fenced code block in a list item followed by an ordered list. A
         // panic is treated as a parse failure, so that the server keeps
@@ -575,6 +594,7 @@ fn line_breaks(text: &str) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use super::run_on_parser_thread;
     use crate::format::format;
 
     fn md(text: &str) -> String {
@@ -1332,6 +1352,19 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[test]
+    fn parser_thread_falls_back_to_a_smaller_stack() {
+        // No system can start a thread with a 1 PiB stack, larger than the
+        // address space.
+        let too_large = 1 << 50;
+        assert_eq!(run_on_parser_thread(&[too_large, 1 << 20], || Ok(1)), Ok(1));
+        let error = run_on_parser_thread(&[too_large], || Ok(1)).unwrap_err();
+        assert!(
+            error.contains("could not start the parser thread"),
+            "{error}"
+        );
     }
 
     #[test]
