@@ -107,36 +107,26 @@ fn expression_signal(value: &str, kind: &MdxExpressionKind) -> MdxSignal {
     // flow expression, and passes a spread on a later line of an inline tag,
     // as in `本文<A\n  {...props} />`, as a plain expression. Both reject it.
     let spread = matches!(kind, MdxExpressionKind::AttributeExpression);
-    let (prefix, suffix) = if spread {
-        ("({", "})")
-    } else {
-        if is_empty_code(value) {
-            return MdxSignal::Ok;
+    // The code alone may be complete when it ends in a line comment, as in
+    // `{a // c}`. It is wrapped in brackets to find such a comment.
+    const BRACKETS: (&str, &str) = ("[", "]");
+    if !spread && is_empty_code(value) {
+        if hides_closing_brace(value, BRACKETS) {
+            return hidden_closing_brace();
         }
-        ("", "")
-    };
+        return MdxSignal::Ok;
+    }
+    let (prefix, suffix) = if spread { ("({", "})") } else { ("", "") };
     let source = format!("{prefix}{value}{suffix}");
     let allocator = Allocator::default();
     let errors = match Parser::new(&allocator, &source, SourceType::jsx()).parse_expression() {
         Ok(expression) if spread => return spread_signal(&expression, prefix.len()),
+        Ok(_) if hides_closing_brace(value, BRACKETS) => return hidden_closing_brace(),
         Ok(_) => return MdxSignal::Ok,
         Err(errors) => errors,
     };
-    // A line comment at the end, as in `{...a // c}`, also hides the added
-    // `})`. mdx-js rejects it, so it is reported at the `}` instead of
-    // asking for more input up to the end of the document.
-    if spread {
-        let allocator = Allocator::default();
-        let source = format!("{prefix}{value}\n{suffix}");
-        if Parser::new(&allocator, &source, SourceType::jsx())
-            .parse_expression()
-            .is_ok()
-        {
-            return expression_error(
-                "Unexpected line comment at the end of a spread: it hides the closing brace",
-                value.len(),
-            );
-        }
+    if spread && hides_closing_brace(value, (prefix, suffix)) {
+        return hidden_closing_brace();
     }
     signal(
         errors.errors().next(),
@@ -176,6 +166,33 @@ fn expression_error(reason: &str, offset: usize) -> MdxSignal {
     MdxSignal::Error(
         reason.to_string(),
         offset,
+        Box::new("tex-japanese-formatter".to_string()),
+        Box::new("expression".to_string()),
+    )
+}
+
+/// Whether the code ends in a line comment, so that the `}` after it in the
+/// document is part of the comment, as in `{a // c}`. The code is wrapped
+/// in `prefix` and `suffix`, and the comment hides the suffix if the code
+/// only parses with a line break before it.
+fn hides_closing_brace(value: &str, (prefix, suffix): (&str, &str)) -> bool {
+    let parses = |source: String| {
+        let allocator = Allocator::default();
+        Parser::new(&allocator, &source, SourceType::jsx())
+            .parse_expression()
+            .is_ok()
+    };
+    value.contains("//")
+        && !parses(format!("{prefix}{value}{suffix}"))
+        && parses(format!("{prefix}{value}\n{suffix}"))
+}
+
+/// Asks markdown-rs to read on to the next `}`, as mdx-js does, when the
+/// `}` is in a line comment. If there is none, markdown-rs reports this at
+/// the end of the document.
+fn hidden_closing_brace() -> MdxSignal {
+    MdxSignal::Eof(
+        "Unexpected line comment in expression: it hides the closing brace".to_string(),
         Box::new("tex-japanese-formatter".to_string()),
         Box::new("expression".to_string()),
     )
@@ -1013,19 +1030,20 @@ mod tests {
             // Empty.
             ("", 0),
             ("/* x */", 0),
-            // At the `}`: the line comment hides the added `})`.
-            ("...a // c", 9),
         ] {
             match expression_signal(source, &spread) {
                 MdxSignal::Error(_, at, ..) => assert_eq!(at, offset, "{source}"),
                 _ => panic!("expected an error: {source}"),
             }
         }
-        // The `}` may close the inner object, as in `{...{a: 1 // c}\n}}`.
-        assert!(matches!(
-            expression_signal("...{a: 1 // c", &spread),
-            MdxSignal::Eof(..)
-        ));
+        // The `}` may be in a line comment, as in `{...a // c}\n}`, or close
+        // the inner object, as in `{...{a: 1 // c}\n}}`.
+        for source in ["...a // c", "...a // ", "...{a: 1 // c"] {
+            assert!(
+                matches!(expression_signal(source, &spread), MdxSignal::Eof(..)),
+                "{source}"
+            );
+        }
         // A spread is only allowed as an attribute.
         for kind in [
             MdxExpressionKind::Expression,
@@ -1042,7 +1060,6 @@ mod tests {
     fn mdx_rejects_what_mdx_js_rejects_in_spreads() {
         // The positions are those of mdx-js 3.1.1.
         for (input, at) in [
-            ("<A {...a // c} />本文、\n\n次。\n", " 1:14: "),
             ("本文<A\n  {...a // c} />です、\n", " 2:4: "),
             ("<A {...c, d} />本文、\n", " 1:11: "),
             ("<A {a} />本文、\n", " 1:5: "),
@@ -1071,6 +1088,9 @@ mod tests {
             "<A {/* x */ ...c /* y */} />本文、\n",
             "<A {...a // c\n} />本文、\n",
             "<A {...{a: 1 // c}\n}} />本文、\n",
+            // The first `}` is in the line comment.
+            "<A {...a // c}\n} />本文、\n",
+            "<A {...a // }\n} />本文、\n",
             "本文、<A {...c}\n/>です。\n",
             // A tag in flow reads its later lines itself.
             "<A\n  b={1}\n  {...c}\n/>\n\n本文、\n",
@@ -1078,6 +1098,68 @@ mod tests {
             let expected = input.replace('、', "，").replace('。', "．");
             assert_eq!(mdx(input), expected, "{input}");
         }
+    }
+
+    #[test]
+    fn mdx_line_comments_hiding_the_closing_brace() {
+        use super::expression_signal;
+        use markdown::{MdxExpressionKind, MdxSignal};
+        let expression = MdxExpressionKind::Expression;
+        let value = MdxExpressionKind::AttributeValueExpression;
+        // The `}` is in the comment, so markdown-rs reads on to the next `}`.
+        for (source, kind) in [
+            ("a // c", &expression),
+            ("a // ", &expression),
+            ("// c", &expression),
+            ("a // c", &value),
+            ("// c", &value),
+        ] {
+            assert!(
+                matches!(expression_signal(source, kind), MdxSignal::Eof(..)),
+                "{source}"
+            );
+        }
+        for source in [
+            "a // c\n",
+            "// c\n",
+            "'//'",
+            "`//`",
+            "a /* // */",
+            "/\\/\\//.test(x)",
+            "<a href=\"http://x\">t</a>",
+            "1 / 2 / 3",
+        ] {
+            assert!(
+                matches!(expression_signal(source, &expression), MdxSignal::Ok),
+                "{source}"
+            );
+        }
+
+        // Accepted by mdx-js 3.1.1: the expression ends at the next `}`.
+        for input in [
+            "{a // }\n}\n\n本文、\n",
+            "本文、{a // c}\n}です。\n",
+            "<A b={a // c}\n} />本文、\n",
+            "本文、{// c\n}です。\n",
+        ] {
+            let expected = input.replace('、', "，").replace('。', "．");
+            assert_eq!(mdx(input), expected, "{input}");
+        }
+        // Rejected by mdx-js 3.1.1. The string `'、'` is code, not prose.
+        for input in [
+            "{a // }\n'、'}\n\n本文、\n",
+            "本文{a // }\n'、'}です、\n",
+            "{a // c}\n\n本文、\n",
+            "<A b={a // c} />本文、\n",
+            "{// c}\n\n本文、\n",
+            "<A {...a // c} />本文、\n",
+        ] {
+            assert!(format("mdx", input, &[]).is_err(), "{input}");
+        }
+        // Without a later `}`, at the end of the document.
+        let error = format("mdx", "<A {...a // c} />本文、\n\n次。\n", &[]).unwrap_err();
+        assert!(error.contains(" 4:1: "), "{error}");
+        assert!(error.contains("hides the closing brace"), "{error}");
     }
 
     #[test]
