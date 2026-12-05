@@ -90,7 +90,7 @@ fn esm_signal(source: &str) -> MdxSignal {
         source,
         source.trim_end().len(),
         0,
-        "esm",
+        Code::Esm,
     )
 }
 
@@ -121,7 +121,7 @@ fn expression_signal(value: &str, kind: &MdxExpressionKind) -> MdxSignal {
         &source,
         prefix.len() + value.trim_end().len(),
         prefix.len(),
-        "expression",
+        Code::Expression,
     )
 }
 
@@ -134,27 +134,48 @@ fn is_empty_code(value: &str) -> bool {
         && result.program.directives.is_empty()
 }
 
+/// The kind of code given to `signal`. It decides which errors mean that
+/// more input is needed, because markdown-rs reads on differently after
+/// `Eof`.
+#[derive(Clone, Copy)]
+enum Code {
+    /// After `Eof`, markdown-rs adds the lines up to the next blank line and
+    /// asks again. An error that is not caused by the missing input then no
+    /// longer reaches the end, and is reported where it is. So any error that
+    /// reaches the end asks for more input, such as text in JSX, which oxc
+    /// reports as an unexpected token up to the end.
+    Esm,
+    /// After `Eof`, markdown-rs reads on to the next `}`, and if there is
+    /// none, reports the error at the end of the document. So only errors
+    /// that cut the code short ask for more input: "Expected `}` but found
+    /// EOF" points at the end, and an unterminated string, template literal,
+    /// comment or regular expression spans up to it. Other errors may also
+    /// reach the end, such as `x as any` with a label over the whole
+    /// expression, and they are reported where they start.
+    Expression,
+}
+
 /// Turns the first syntax error of `source` into a signal for markdown-rs.
 /// `content_end` is where the code ends in `source`, and `prefix_len` is
 /// the length of the text added before the code.
-///
-/// Only errors that cut the code short mean that more input is needed:
-/// "Expected `}` but found EOF" points at the end, and an unterminated
-/// string, template literal, comment or regular expression spans up to it.
-/// Other errors may also reach the end, such as `x as any` with a label over
-/// the whole expression, and they are reported where they start.
 fn signal(
     error: Option<&OxcDiagnostic>,
     source: &str,
     content_end: usize,
     prefix_len: usize,
-    rule: &str,
+    code: Code,
 ) -> MdxSignal {
     let Some(error) = error else {
         return MdxSignal::Ok;
     };
     let source_name = Box::new("tex-japanese-formatter".to_string());
-    let rule_id = Box::new(rule.to_string());
+    let rule_id = Box::new(
+        match code {
+            Code::Esm => "esm",
+            Code::Expression => "expression",
+        }
+        .to_string(),
+    );
     let spans: Vec<(usize, usize)> = error
         .labels
         .iter()
@@ -168,9 +189,10 @@ fn signal(
     let unterminated = |start: usize| {
         error.message.starts_with("Unterminated") || source[start..].starts_with('/')
     };
-    let needs_more = spans
-        .iter()
-        .any(|&(start, end)| start >= content_end || (end >= content_end && unterminated(start)));
+    let needs_more = spans.iter().any(|&(start, end)| match code {
+        Code::Esm => end >= content_end,
+        Code::Expression => start >= content_end || (end >= content_end && unterminated(start)),
+    });
     if spans.is_empty() || needs_more {
         MdxSignal::Eof(error.message.to_string(), source_name, rule_id)
     } else {
@@ -765,12 +787,17 @@ mod tests {
             "export const s = `abc",
             "export const s = /* abc",
             "export const f = (a) => a.match(/[}]/) && {\n",
+            // Text in JSX, reported as an unexpected token up to the end.
+            "export const A = <div>text\n",
+            "export const N = () => (\n  <aside>\n    古い情報。\n",
         ] {
             assert_eq!(kind(source), "eof", "{source}");
         }
 
         // Invalid code before the end.
         assert_eq!(kind("export const = 1\nexport const a = 2"), "error");
+        // The missing semicolon is reported right after `1`.
+        assert_eq!(kind("export const a = 1 2"), "error");
 
         // Statements other than import and export declarations.
         for source in [
@@ -909,6 +936,33 @@ mod tests {
         let input = format!("{esm}本文、です。\n");
         let expected = format!("{esm}本文，です．\n");
         assert_eq!(mdx(&input), expected);
+    }
+
+    #[test]
+    fn mdx_esm_with_blank_lines_in_jsx_text() {
+        let esm = concat!(
+            "export const Notice = () => (\n",
+            "  <aside>\n",
+            "    この記事は古い情報を含みます。\n",
+            "\n",
+            "    最新版を参照してください。\n",
+            "  </aside>\n",
+            ")\n",
+            "\n",
+            "export const A = <div>text\n\n</div>\n",
+            "\n",
+        );
+        let input = format!("{esm}本文、\n");
+        let expected = format!("{esm}本文，\n");
+        assert_eq!(mdx(&input), expected);
+    }
+
+    #[test]
+    fn mdx_esm_errors_point_at_the_statement() {
+        // The error reaches the end of the block, so the following lines are
+        // added to the code, and then the error is reported where it is.
+        let error = format("mdx", "a\n\nexport const a = x as any\n\nb\n\nc\n", &[]).unwrap_err();
+        assert!(error.contains(" 3:18: Type assertion"), "{error}");
     }
 
     #[test]
