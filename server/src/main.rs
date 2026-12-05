@@ -15,6 +15,7 @@ use tower_lsp::{Client, LanguageServer, LspService, Server};
 struct DocumentState {
     text: String,
     language_id: Option<String>,
+    version: i32,
 }
 
 #[derive(Debug)]
@@ -129,6 +130,7 @@ impl LanguageServer for Backend {
             DocumentState {
                 text: document.text,
                 language_id: Some(document.language_id),
+                version: document.version,
             },
         );
     }
@@ -139,6 +141,7 @@ impl LanguageServer for Backend {
         if let Some(change) = params.content_changes.last() {
             entry.text = change.text.clone();
         }
+        entry.version = params.text_document.version;
     }
 
     async fn did_close(&self, params: DidCloseTextDocumentParams) {
@@ -169,6 +172,7 @@ impl LanguageServer for Backend {
 
         let language_id = language_id.to_string();
         let text = doc.text.clone();
+        let version = doc.version;
         // Release the lock before parsing, so that document updates are not
         // blocked meanwhile.
         drop(documents);
@@ -206,6 +210,20 @@ impl LanguageServer for Backend {
         })
         .await
         .unwrap_or_else(|error| Err(format!("formatting failed: {error}")));
+
+        // The edits are for the text when the request arrived. The client may
+        // apply them to the current text, where they would replace other
+        // characters.
+        let documents = self.documents.read().await;
+        if documents.get(uri).map(|doc| doc.version) != Some(version) {
+            return Err(Error {
+                code: ErrorCode::ContentModified,
+                message: format!("{uri}: skipped formatting, the document changed meanwhile")
+                    .into(),
+                data: None,
+            });
+        }
+        drop(documents);
 
         match result {
             Ok((edits, warnings)) => {

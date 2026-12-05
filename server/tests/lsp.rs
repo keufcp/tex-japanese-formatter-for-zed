@@ -560,6 +560,60 @@ fn cancelled_formatting_counts_until_its_parse_ends() {
     assert_eq!(response(later)["error"]["code"], json!(-32803));
 }
 
+/// Sends `change` to the server while it parses a formatting request, and
+/// returns the response to the request.
+fn format_while(client: &mut Client, change: impl FnOnce(&mut Client)) -> Value {
+    let id = client.send_request(
+        "textDocument/formatting",
+        formatting_params("file:///slow.md"),
+    );
+    // Let the parse start before the change.
+    std::thread::sleep(Duration::from_secs(1));
+    change(client);
+    let response = client.next_reply();
+    assert_eq!(response["id"], json!(id));
+    response
+}
+
+#[test]
+fn document_changed_while_formatting_is_not_formatted() {
+    let mut client = Client::start(json!({ "targetLanguages": ["markdown"] }));
+    // A document that takes a few seconds to parse.
+    let quote = ">".repeat(20_000);
+    let text = format!("{quote} 引用、\n");
+    client.open("file:///slow.md", "markdown", &text);
+
+    // Edits for the old text would replace other characters in the new one.
+    let changed = format!("前置き\n{text}");
+    let response = format_while(&mut client, |client| {
+        client.change("file:///slow.md", 2, &changed)
+    });
+    // `ContentModified`.
+    assert_eq!(response["error"]["code"], json!(-32801), "{response}");
+
+    // The new text is formatted at the next request.
+    assert_eq!(
+        apply(&changed, &client.format("file:///slow.md")),
+        format!("前置き\n{quote} 引用，\n")
+    );
+}
+
+#[test]
+fn document_closed_while_formatting_is_not_formatted() {
+    let mut client = Client::start(json!({ "targetLanguages": ["markdown"] }));
+    // A document that takes a few seconds to parse.
+    let text = format!("{} 引用、\n", ">".repeat(20_000));
+    client.open("file:///slow.md", "markdown", &text);
+
+    let response = format_while(&mut client, |client| {
+        client.notify(
+            "textDocument/didClose",
+            json!({ "textDocument": { "uri": "file:///slow.md" } }),
+        )
+    });
+    assert_eq!(response["error"]["code"], json!(-32801), "{response}");
+}
+
 #[test]
 fn invalid_mdx_is_left_untouched() {
     let mut client = Client::start(json!({ "targetLanguages": ["mdx"] }));
