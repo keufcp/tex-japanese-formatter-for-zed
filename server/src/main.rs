@@ -1,7 +1,8 @@
 mod config;
 mod format;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use config::FormatterConfig;
 use format::FormatOptions;
@@ -21,6 +22,36 @@ struct Backend {
     client: Client,
     config: RwLock<FormatterConfig>,
     documents: RwLock<HashMap<Url, DocumentState>>,
+    parsing: Parsing,
+}
+
+/// The documents being formatted. A parse cannot be stopped, and it runs to
+/// the end even if its request is cancelled, so a document stays here until
+/// its parse ends.
+type Parsing = Arc<Mutex<HashSet<Url>>>;
+
+/// Keeps a document in `Parsing` until it is dropped.
+struct ParsingGuard {
+    parsing: Parsing,
+    uri: Url,
+}
+
+impl ParsingGuard {
+    /// Returns `None` if the document is already being formatted.
+    fn new(parsing: &Parsing, uri: &Url) -> Option<Self> {
+        let mut documents = parsing.lock().unwrap_or_else(PoisonError::into_inner);
+        documents.insert(uri.clone()).then(|| Self {
+            parsing: Arc::clone(parsing),
+            uri: uri.clone(),
+        })
+    }
+}
+
+impl Drop for ParsingGuard {
+    fn drop(&mut self) {
+        let mut documents = self.parsing.lock().unwrap_or_else(PoisonError::into_inner);
+        documents.remove(&self.uri);
+    }
 }
 
 impl Backend {
@@ -139,9 +170,26 @@ impl LanguageServer for Backend {
         // blocked meanwhile.
         drop(documents);
 
-        // Parsing a large Markdown document can take seconds. It runs off the
-        // async runtime, so that the server keeps handling other messages.
+        // Parsing a large Markdown document can take seconds. Without this
+        // check, each save would start another parse while earlier ones still
+        // run, and requests waiting for them would fill the few slots in
+        // which tower-lsp handles messages (4 by default).
+        let uri = &params.text_document.uri;
+        let Some(guard) = ParsingGuard::new(&self.parsing, uri) else {
+            self.client
+                .log_message(
+                    MessageType::WARNING,
+                    format!(
+                        "{uri}: skipped formatting, still formatting it for an earlier request"
+                    ),
+                )
+                .await;
+            return Ok(Some(Vec::new()));
+        };
+        // The parse runs off the async runtime, so that the server keeps
+        // handling other messages.
         let result = tokio::task::spawn_blocking(move || {
+            let _guard = guard;
             let options = FormatOptions {
                 frontmatter_exclude_keys: &config.frontmatter_exclude_keys,
             };
@@ -192,6 +240,7 @@ async fn main() {
         client,
         config: RwLock::new(FormatterConfig::default()),
         documents: RwLock::new(HashMap::new()),
+        parsing: Parsing::default(),
     });
 
     Server::new(stdin, stdout, socket).serve(service).await;

@@ -489,6 +489,76 @@ fn other_requests_are_handled_while_formatting() {
 }
 
 #[test]
+fn document_being_formatted_is_not_formatted_again() {
+    let mut client = Client::start(json!({ "targetLanguages": ["markdown"] }));
+    // A document that takes a few seconds to parse.
+    let quote = ">".repeat(20_000);
+    let text = format!("{quote} 引用、\n");
+    let expected = format!("{quote} 引用，\n");
+    client.open("file:///slow.md", "markdown", &text);
+
+    let ids = [
+        client.send_request(
+            "textDocument/formatting",
+            formatting_params("file:///slow.md"),
+        ),
+        client.send_request(
+            "textDocument/formatting",
+            formatting_params("file:///slow.md"),
+        ),
+    ];
+    // One of them is answered at once with no edits, the other after parsing.
+    let skipped = client.next_response();
+    assert_eq!(skipped["result"], json!([]));
+    let formatted = client.next_response();
+    assert_ne!(skipped["id"], formatted["id"]);
+    assert!(
+        ids.iter()
+            .all(|&id| [&skipped["id"], &formatted["id"]].contains(&&json!(id)))
+    );
+    let edits = formatted["result"].as_array().cloned().unwrap();
+    assert_eq!(apply(&text, &edits), expected);
+    let warning = client.expect_warning();
+    assert!(warning.contains("still formatting it"), "{warning}");
+
+    // Once the parse has ended, the document is formatted again.
+    assert_eq!(apply(&text, &client.format("file:///slow.md")), expected);
+}
+
+#[test]
+fn cancelled_formatting_counts_until_its_parse_ends() {
+    let mut client = Client::start(json!({ "targetLanguages": ["markdown"] }));
+    // A document that takes a few seconds to parse.
+    let text = format!("{} 引用、\n", ">".repeat(20_000));
+    client.open("file:///slow.md", "markdown", &text);
+
+    let cancelled = client.send_request(
+        "textDocument/formatting",
+        formatting_params("file:///slow.md"),
+    );
+    // Let the parse start before cancelling the request.
+    std::thread::sleep(Duration::from_secs(1));
+    client.notify("$/cancelRequest", json!({ "id": cancelled }));
+    let later = client.send_request(
+        "textDocument/formatting",
+        formatting_params("file:///slow.md"),
+    );
+
+    let mut responses = Vec::new();
+    while responses.len() < 2 {
+        let message = client.receive();
+        if message.get("id").is_some() && message.get("method").is_none() {
+            responses.push(message);
+        }
+    }
+    let response = |id: u64| responses.iter().find(|r| r["id"] == json!(id)).unwrap();
+    // `RequestCancelled`.
+    assert_eq!(response(cancelled)["error"]["code"], json!(-32800));
+    // The parse of the cancelled request is still running.
+    assert_eq!(response(later)["result"], json!([]));
+}
+
+#[test]
 fn invalid_mdx_is_left_untouched() {
     let mut client = Client::start(json!({ "targetLanguages": ["mdx"] }));
     client.open("file:///broken.mdx", "mdx", "<Note>\n本文、\n");
