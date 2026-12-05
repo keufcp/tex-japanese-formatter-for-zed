@@ -2,13 +2,19 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::time::Duration;
 
 use serde_json::{Value, json};
+
+/// How long to wait for a message from the server. A server that stops
+/// responding makes the test fail instead of hanging.
+const RECEIVE_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct Client {
     child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    messages: Receiver<Value>,
     next_id: u64,
     /// Messages from the server other than responses to our requests.
     notifications: Vec<Value>,
@@ -24,10 +30,20 @@ impl Client {
             .expect("failed to start server");
         let stdin = child.stdin.take().unwrap();
         let stdout = BufReader::new(child.stdout.take().unwrap());
+        // Reads on another thread, so that waiting for a message can time out.
+        let (sender, messages) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut stdout = stdout;
+            while let Some(message) = read_message(&mut stdout) {
+                if sender.send(message).is_err() {
+                    break;
+                }
+            }
+        });
         let mut client = Self {
             child,
             stdin,
-            stdout,
+            messages,
             next_id: 1,
             notifications: Vec::new(),
         };
@@ -52,21 +68,13 @@ impl Client {
     }
 
     fn receive(&mut self) -> Value {
-        let mut length = 0;
-        loop {
-            let mut line = String::new();
-            self.stdout.read_line(&mut line).unwrap();
-            let line = line.trim_end();
-            if line.is_empty() {
-                break;
+        match self.messages.recv_timeout(RECEIVE_TIMEOUT) {
+            Ok(message) => message,
+            Err(RecvTimeoutError::Timeout) => {
+                panic!("the server did not respond within {RECEIVE_TIMEOUT:?}")
             }
-            if let Some(value) = line.strip_prefix("Content-Length: ") {
-                length = value.parse().unwrap();
-            }
+            Err(RecvTimeoutError::Disconnected) => panic!("the server closed its output"),
         }
-        let mut body = vec![0; length];
-        self.stdout.read_exact(&mut body).unwrap();
-        serde_json::from_slice(&body).unwrap()
     }
 
     fn notify(&mut self, method: &str, params: Value) {
@@ -146,6 +154,27 @@ impl Client {
         );
         result.as_array().cloned().unwrap_or_default()
     }
+}
+
+/// Reads one LSP message, or returns `None` when the output is closed.
+fn read_message(stdout: &mut BufReader<ChildStdout>) -> Option<Value> {
+    let mut length = None;
+    loop {
+        let mut line = String::new();
+        if stdout.read_line(&mut line).ok()? == 0 {
+            return None;
+        }
+        let line = line.trim_end();
+        if line.is_empty() {
+            break;
+        }
+        if let Some(value) = line.strip_prefix("Content-Length: ") {
+            length = Some(value.parse().unwrap());
+        }
+    }
+    let mut body = vec![0; length?];
+    stdout.read_exact(&mut body).ok()?;
+    Some(serde_json::from_slice(&body).unwrap())
 }
 
 impl Drop for Client {
