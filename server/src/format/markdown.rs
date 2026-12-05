@@ -10,7 +10,7 @@ use markdown::{Constructs, MdxExpressionKind, MdxSignal, ParseOptions};
 use oxc_allocator::Allocator;
 use oxc_diagnostics::OxcDiagnostic;
 use oxc_parser::Parser;
-use oxc_span::SourceType;
+use oxc_span::{GetSpan, SourceType};
 
 use super::{Conversion, FormatOptions, yaml};
 
@@ -69,6 +69,23 @@ fn parse_options(flavor: Flavor) -> ParseOptions {
 fn esm_signal(source: &str) -> MdxSignal {
     let allocator = Allocator::default();
     let result = Parser::new(&allocator, source, SourceType::jsx()).parse();
+    // Like mdx-js, only import and export declarations are allowed, so that
+    // a JSX line right after an `import` line is not taken as code.
+    if result.diagnostics.errors().next().is_none()
+        && let Some(statement) = result
+            .program
+            .body
+            .iter()
+            .find(|statement| !statement.is_module_declaration())
+    {
+        return MdxSignal::Error(
+            "unexpected statement in ESM: only import and export declarations are allowed"
+                .to_string(),
+            statement.span().start as usize,
+            Box::new("tex-japanese-formatter".to_string()),
+            Box::new("esm".to_string()),
+        );
+    }
     signal(
         result.diagnostics.errors().next(),
         source.trim_end().len(),
@@ -706,6 +723,28 @@ mod tests {
 
         // Invalid code before the end.
         assert_eq!(kind("export const = 1\nexport const a = 2"), "error");
+
+        // Statements other than import and export declarations.
+        for source in [
+            "import a from 'a'\n<A>中、</A>",
+            "export const a = 1\nconsole.log(a)",
+            "export const a = 1\nconst b = 2",
+            "import a from 'a';\n;",
+        ] {
+            assert_eq!(kind(source), "error", "{source}");
+        }
+        // Comments are not statements.
+        assert_eq!(kind("import a from 'a' // 注\n/* 注 */"), "ok");
+    }
+
+    #[test]
+    fn mdx_jsx_after_import_is_reported() {
+        assert!(format("mdx", "import a from 'a'\n<A>中、</A>\n", &[]).is_err());
+        // With a blank line, the JSX is content.
+        assert_eq!(
+            mdx("import a from 'a'\n\n<A>中、</A>\n"),
+            "import a from 'a'\n\n<A>中，</A>\n"
+        );
     }
 
     #[test]
