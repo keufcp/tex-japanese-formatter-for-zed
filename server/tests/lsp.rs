@@ -429,6 +429,20 @@ fn server_keeps_responding_after_a_parser_panic() {
 }
 
 #[test]
+fn formats_deeply_nested_document() {
+    let mut client = Client::start(json!({ "targetLanguages": ["markdown"] }));
+    // Deep enough to overflow the stack of the thread that handles requests,
+    // which would abort the server.
+    let quote = ">".repeat(10_000);
+    let text = format!("{quote} 引用、\n");
+    client.open("file:///deep.md", "markdown", &text);
+    assert_eq!(
+        apply(&text, &client.format("file:///deep.md")),
+        format!("{quote} 引用，\n")
+    );
+}
+
+#[test]
 fn invalid_mdx_is_left_untouched() {
     let mut client = Client::start(json!({ "targetLanguages": ["mdx"] }));
     client.open("file:///broken.mdx", "mdx", "<Note>\n本文、\n");

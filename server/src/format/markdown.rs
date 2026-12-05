@@ -3,7 +3,6 @@
 //! are left untouched.
 
 use std::ops::Range;
-use std::panic::AssertUnwindSafe;
 
 use markdown::mdast::{Node, ReferenceKind};
 use markdown::{Constructs, MdxExpressionKind, MdxSignal, ParseOptions};
@@ -172,16 +171,36 @@ fn signal(
     }
 }
 
+/// The stack size of the thread that parses a document.
+///
+/// markdown-rs recurses once per level of nesting (block quotes, emphasis,
+/// JSX elements, ...), using about 300 bytes per level in release builds.
+/// A stack overflow aborts the process rather than panicking, and the stack
+/// of the thread that handles requests (1 MiB for the main thread on
+/// Windows) overflows at a few thousand levels. 256 MiB lasts for about a
+/// million levels, deeper than markdown-rs can parse in practical time: its
+/// time grows with the square of the depth, and 80,000 levels take minutes.
+/// Only the pages in use take memory.
+const PARSER_STACK_SIZE: usize = 256 << 20;
+
 pub fn convertible_ranges(
     text: &str,
     flavor: Flavor,
     options: &FormatOptions,
 ) -> Result<Conversion, String> {
-    // markdown-rs 1.0.0 panics on some unfinished documents, such as a fenced
-    // code block in a list item followed by an ordered list. A panic is
-    // treated as a parse failure, so that the server keeps responding.
-    std::panic::catch_unwind(AssertUnwindSafe(|| analyze(text, flavor, options))).unwrap_or_else(
-        |payload| {
+    std::thread::scope(|scope| {
+        let parser = std::thread::Builder::new()
+            .name("markdown-parser".to_string())
+            .stack_size(PARSER_STACK_SIZE)
+            .spawn_scoped(scope, || analyze(text, flavor, options))
+            .map_err(|error| {
+                format!("failed to parse document: could not start the parser thread: {error}")
+            })?;
+        // markdown-rs 1.0.0 panics on some unfinished documents, such as a
+        // fenced code block in a list item followed by an ordered list. A
+        // panic is treated as a parse failure, so that the server keeps
+        // responding.
+        parser.join().unwrap_or_else(|payload| {
             let reason = payload
                 .downcast_ref::<&str>()
                 .map(|message| message.to_string())
@@ -190,8 +209,8 @@ pub fn convertible_ranges(
             Err(format!(
                 "failed to parse document: the parser panicked: {reason}"
             ))
-        },
-    )
+        })
+    })
 }
 
 fn analyze(text: &str, flavor: Flavor, options: &FormatOptions) -> Result<Conversion, String> {
@@ -211,7 +230,7 @@ fn analyze(text: &str, flavor: Flavor, options: &FormatOptions) -> Result<Conver
             }
         }
     }
-    collect(&tree, text, options, &mut ranges);
+    collect(&tree, text, &mut ranges);
     Ok(Conversion { ranges, warnings })
 }
 
@@ -274,25 +293,32 @@ fn has_unquoted_angle_bracket(inner: &str) -> bool {
     false
 }
 
-/// Collects the children of a node. In Markdown, inline HTML is not a tree:
-/// `<code>a</code>` is three siblings. Siblings from the opening to the
-/// closing tag of a code element are skipped. An opening tag without a
-/// closing tag among the later siblings is ignored, so that a missing or
-/// misplaced closing tag does not hide the rest of the text.
-fn collect_children(
-    children: &[Node],
-    text: &str,
-    options: &FormatOptions,
-    ranges: &mut Vec<Range<usize>>,
-) {
-    let mut index = 0;
-    while index < children.len() {
-        if let Some(close) = matching_code_close(children, index) {
-            index = close + 1;
+/// Collects the ranges of prose in the tree. The tree is walked with a stack
+/// of its own instead of recursion, so that deep nesting does not use up the
+/// call stack.
+///
+/// In Markdown, inline HTML is not a tree: `<code>a</code>` is three
+/// siblings. Siblings from the opening to the closing tag of a code element
+/// are skipped. An opening tag without a closing tag among the later siblings
+/// is ignored, so that a missing or misplaced closing tag does not hide the
+/// rest of the text.
+fn collect(root: &Node, text: &str, ranges: &mut Vec<Range<usize>>) {
+    // Each entry is a list of siblings and the index of the next one to visit.
+    let mut stack = vec![(std::slice::from_ref(root), 0)];
+    while let Some(top) = stack.last_mut() {
+        let (siblings, index) = *top;
+        let Some(node) = siblings.get(index) else {
+            stack.pop();
+            continue;
+        };
+        if let Some(close) = matching_code_close(siblings, index) {
+            top.1 = close + 1;
             continue;
         }
-        collect(&children[index], text, options, ranges);
-        index += 1;
+        top.1 = index + 1;
+        if let Some(children) = visit(node, text, ranges) {
+            stack.push((children, 0));
+        }
     }
 }
 
@@ -328,24 +354,37 @@ fn code_tag(node: &Node) -> Option<(String, bool)> {
     html_tag(&html.value).filter(|(name, _)| is_code_element(name))
 }
 
-fn collect(node: &Node, text: &str, options: &FormatOptions, ranges: &mut Vec<Range<usize>>) {
+/// Adds the range of a text node, and returns the children to visit next.
+fn visit<'a>(node: &'a Node, text: &str, ranges: &mut Vec<Range<usize>>) -> Option<&'a [Node]> {
     match node {
-        Node::Text(_) => ranges.extend(byte_range(node)),
+        Node::Text(_) => {
+            ranges.extend(byte_range(node));
+            None
+        }
         // MDX: `<code>`, `<kbd>`, ... are elements whose content is code.
         Node::MdxJsxTextElement(element)
-            if element.name.as_deref().is_some_and(is_code_element) => {}
+            if element.name.as_deref().is_some_and(is_code_element) =>
+        {
+            None
+        }
         Node::MdxJsxFlowElement(element)
-            if element.name.as_deref().is_some_and(is_code_element) => {}
+            if element.name.as_deref().is_some_and(is_code_element) =>
+        {
+            None
+        }
         // Handled in `convertible_ranges`.
-        Node::Yaml(_) => {}
-        Node::Link(_) if is_autolink(node, text) => {}
+        Node::Yaml(_) => None,
+        Node::Link(_) if is_autolink(node, text) => None,
         // In `[label]` and `[label][]` the text is also the label that must
         // match the definition, so converting it would break the link.
         Node::LinkReference(reference)
             if matches!(
                 reference.reference_kind,
                 ReferenceKind::Shortcut | ReferenceKind::Collapsed
-            ) => {}
+            ) =>
+        {
+            None
+        }
         // Leaves that are not prose.
         Node::Code(_)
         | Node::InlineCode(_)
@@ -361,12 +400,8 @@ fn collect(node: &Node, text: &str, options: &FormatOptions, ranges: &mut Vec<Ra
         | Node::Definition(_)
         | Node::FootnoteReference(_)
         | Node::Break(_)
-        | Node::ThematicBreak(_) => {}
-        _ => {
-            if let Some(children) = node.children() {
-                collect_children(children, text, options, ranges);
-            }
-        }
+        | Node::ThematicBreak(_) => None,
+        _ => node.children().map(Vec::as_slice),
     }
 }
 
@@ -895,6 +930,32 @@ mod tests {
                 assert!(error.contains("the parser panicked"), "{error}");
             }
         }
+    }
+
+    #[test]
+    fn deep_nesting_does_not_overflow_the_stack() {
+        // A small stack like that of the thread that handles requests (1 MiB
+        // for the main thread on Windows). A stack overflow would abort the
+        // whole test process instead of failing this test.
+        let small_stack = std::thread::Builder::new().stack_size(1 << 20);
+        small_stack
+            .spawn(|| {
+                let depth = 10_000;
+                let quote = ">".repeat(depth);
+                assert_eq!(
+                    md(&format!("{quote} 引用、\n")),
+                    format!("{quote} 引用，\n")
+                );
+                let open = "<A>".repeat(depth);
+                let close = "</A>".repeat(depth);
+                assert_eq!(
+                    mdx(&format!("{open}本文、{close}\n")),
+                    format!("{open}本文，{close}\n")
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]
