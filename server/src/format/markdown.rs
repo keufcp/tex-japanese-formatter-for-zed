@@ -7,9 +7,10 @@ use std::ops::Range;
 use markdown::mdast::{Node, ReferenceKind};
 use markdown::{Constructs, MdxExpressionKind, MdxSignal, ParseOptions};
 use oxc_allocator::Allocator;
+use oxc_ast::ast::{Expression, ObjectPropertyKind};
 use oxc_diagnostics::OxcDiagnostic;
 use oxc_parser::Parser;
-use oxc_span::{GetSpan, SourceType};
+use oxc_span::{GetSpan, SourceType, Span};
 
 use super::{Conversion, FormatOptions, yaml};
 
@@ -100,12 +101,12 @@ fn esm_signal(source: &str) -> MdxSignal {
 /// markdown-rs calls this at each `}`. If the `}` is inside a string, a
 /// comment or nested braces, `Eof` asks it to read on to the next `}`.
 fn expression_signal(value: &str, kind: &MdxExpressionKind) -> MdxSignal {
-    // `{...props}` in a tag is a spread, as in an object literal. markdown-rs
-    // 1.0.0 passes a spread on a later line of an inline tag, as in
-    // `本文<A\n  {...props} />`, as a plain expression, so a spread is also
-    // told by its `...`.
-    let spread =
-        matches!(kind, MdxExpressionKind::AttributeExpression) || starts_with_spread(value);
+    // `{...props}` in a tag is a spread, parsed as an object literal.
+    //
+    // Like mdx-js, markdown-rs checks whether a line in a paragraph starts a
+    // flow expression, and passes a spread on a later line of an inline tag,
+    // as in `本文<A\n  {...props} />`, as a plain expression. Both reject it.
+    let spread = matches!(kind, MdxExpressionKind::AttributeExpression);
     let (prefix, suffix) = if spread {
         ("({", "})")
     } else {
@@ -117,9 +118,26 @@ fn expression_signal(value: &str, kind: &MdxExpressionKind) -> MdxSignal {
     let source = format!("{prefix}{value}{suffix}");
     let allocator = Allocator::default();
     let errors = match Parser::new(&allocator, &source, SourceType::jsx()).parse_expression() {
+        Ok(expression) if spread => return spread_signal(&expression, prefix.len()),
         Ok(_) => return MdxSignal::Ok,
         Err(errors) => errors,
     };
+    // A line comment at the end, as in `{...a // c}`, also hides the added
+    // `})`. mdx-js rejects it, so it is reported at the `}` instead of
+    // asking for more input up to the end of the document.
+    if spread {
+        let allocator = Allocator::default();
+        let source = format!("{prefix}{value}\n{suffix}");
+        if Parser::new(&allocator, &source, SourceType::jsx())
+            .parse_expression()
+            .is_ok()
+        {
+            return expression_error(
+                "Unexpected line comment at the end of a spread: it hides the closing brace",
+                value.len(),
+            );
+        }
+    }
     signal(
         errors.errors().next(),
         &source,
@@ -131,24 +149,36 @@ fn expression_signal(value: &str, kind: &MdxExpressionKind) -> MdxSignal {
     )
 }
 
-/// Whether the code starts with `...`, after whitespace and comments.
-fn starts_with_spread(value: &str) -> bool {
-    let mut rest = value;
-    loop {
-        rest = rest.trim_start();
-        if let Some(comment) = rest.strip_prefix("//") {
-            rest = comment
-                .split_once(['\n', '\r'])
-                .map_or("", |(_, after)| after);
-        } else if let Some(comment) = rest.strip_prefix("/*") {
-            let Some((_, after)) = comment.split_once("*/") else {
-                return false;
-            };
-            rest = after;
-        } else {
-            return rest.starts_with("...");
-        }
+/// Checks that a spread attribute, parsed as an object literal, holds exactly
+/// one spread, as mdx-js does. `prefix_len` is the length of the `({` added
+/// before the code.
+fn spread_signal(expression: &Expression, prefix_len: usize) -> MdxSignal {
+    let Expression::ObjectExpression(object) = expression.without_parentheses() else {
+        unreachable!("a spread is parsed as an object literal");
+    };
+    let at = |span: Span| (span.start as usize).saturating_sub(prefix_len);
+    match object.properties.as_slice() {
+        [] => expression_error("Unexpected empty expression", 0),
+        [ObjectPropertyKind::SpreadProperty(_)] => MdxSignal::Ok,
+        [ObjectPropertyKind::ObjectProperty(property), ..] => expression_error(
+            "Unexpected `Property` in code: only spread elements are supported",
+            at(property.span),
+        ),
+        [_, extra, ..] => expression_error(
+            "Unexpected extra content in spread: only a single spread is supported",
+            at(extra.span()),
+        ),
     }
+}
+
+/// An error in an expression, `offset` bytes into its code.
+fn expression_error(reason: &str, offset: usize) -> MdxSignal {
+    MdxSignal::Error(
+        reason.to_string(),
+        offset,
+        Box::new("tex-japanese-formatter".to_string()),
+        Box::new("expression".to_string()),
+    )
 }
 
 /// Whether the code has only whitespace and comments, as in `{/* note */}`.
@@ -963,41 +993,91 @@ mod tests {
     }
 
     #[test]
-    fn spreads_are_told_by_their_dots() {
-        use super::starts_with_spread;
-        for value in [
-            "...c",
-            "  ...c",
-            "/* 注 */ ...c",
-            "// 注\n...c",
-            "/**/...{a: 1",
-        ] {
-            assert!(starts_with_spread(value), "{value}");
+    fn mdx_spread_attributes_hold_a_single_spread() {
+        use super::expression_signal;
+        use markdown::{MdxExpressionKind, MdxSignal};
+        let spread = MdxExpressionKind::AttributeExpression;
+        for source in ["...c,", "/* x */ ...c /* y */", "...a // c\n", "...{a: 1}"] {
+            assert!(
+                matches!(expression_signal(source, &spread), MdxSignal::Ok),
+                "{source}"
+            );
         }
-        for value in ["c", "a ...c", "/* ...c */ c", "// ...c", "/* ...c", "'...'"] {
-            assert!(!starts_with_spread(value), "{value}");
+        for (source, offset) in [
+            // At the second property.
+            ("...c, d", 6),
+            ("...c, ...d", 6),
+            // At the property that is not a spread.
+            ("a", 0),
+            (" a, ...c", 1),
+            // Empty.
+            ("", 0),
+            ("/* x */", 0),
+            // At the `}`: the line comment hides the added `})`.
+            ("...a // c", 9),
+        ] {
+            match expression_signal(source, &spread) {
+                MdxSignal::Error(_, at, ..) => assert_eq!(at, offset, "{source}"),
+                _ => panic!("expected an error: {source}"),
+            }
+        }
+        // The `}` may close the inner object, as in `{...{a: 1 // c}\n}}`.
+        assert!(matches!(
+            expression_signal("...{a: 1 // c", &spread),
+            MdxSignal::Eof(..)
+        ));
+        // A spread is only allowed as an attribute.
+        for kind in [
+            MdxExpressionKind::Expression,
+            MdxExpressionKind::AttributeValueExpression,
+        ] {
+            assert!(
+                matches!(expression_signal("...c", &kind), MdxSignal::Error(..)),
+                "{kind:?}"
+            );
         }
     }
 
     #[test]
-    fn mdx_spreads_on_later_lines_of_inline_tags() {
-        // markdown-rs passes these spreads as plain expressions.
+    fn mdx_rejects_what_mdx_js_rejects_in_spreads() {
+        // The positions are those of mdx-js 3.1.1.
+        for (input, at) in [
+            ("<A {...a // c} />本文、\n\n次。\n", " 1:14: "),
+            ("本文<A\n  {...a // c} />です、\n", " 2:4: "),
+            ("<A {...c, d} />本文、\n", " 1:11: "),
+            ("<A {a} />本文、\n", " 1:5: "),
+            ("<A {} />本文、\n", " 1:5: "),
+            ("<A b={...c} />本文、\n", " 1:7: "),
+            ("{...a}\n\n本文、\n", " 1:2: "),
+            // markdown-rs and mdx-js check whether the later line starts a
+            // flow expression, and pass the spread as a plain expression.
+            ("本文、<A\n  {...c}\n/>です。\n", " 2:4: "),
+            ("本文、<A b={x}\n  {...c} />です。\n", " 2:4: "),
+            ("- 本文、<A\n  {...c} />です。\n", " 2:4: "),
+            ("<B>\n  本文、<A\n    {...c} />です。\n</B>\n", " 3:6: "),
+        ] {
+            let error = format("mdx", input, &[]).unwrap_err();
+            assert!(error.contains(at), "{input}: {error}");
+        }
+        // markdown-rs counts columns in bytes, and mdx-js in characters (1:4).
+        let error = format("mdx", "本文{...a}です、\n", &[]).unwrap_err();
+        assert!(error.contains(" 1:8: "), "{error}");
+    }
+
+    #[test]
+    fn mdx_accepts_what_mdx_js_accepts_in_spreads() {
         for input in [
-            "本文、<A\n  {...c}\n/>です。\n",
-            "本文、<A b={x}\n  {...c} />です。\n",
-            "本文、<A\n  {/* 注 */ ...{d: {e: '}、'}}} />です。\n",
-            "- 本文、<A\n  {...c} />です。\n",
-            "> 本文、<A\n> {...c} />です。\n",
-            "<B>\n  本文、<A\n    {...c} />です。\n</B>\n",
+            "<A {...c,} />本文、\n",
+            "<A {/* x */ ...c /* y */} />本文、\n",
+            "<A {...a // c\n} />本文、\n",
+            "<A {...{a: 1 // c}\n}} />本文、\n",
+            "本文、<A {...c}\n/>です。\n",
+            // A tag in flow reads its later lines itself.
+            "<A\n  b={1}\n  {...c}\n/>\n\n本文、\n",
         ] {
             let expected = input.replace('、', "，").replace('。', "．");
-            // The string in the attribute is not converted.
-            let expected = expected.replace("'}，'", "'}、'");
             assert_eq!(mdx(input), expected, "{input}");
         }
-        let error = format("mdx", "本文、<A\n  {...}\n/>です。\n", &[]).unwrap_err();
-        // At the `}`.
-        assert!(error.contains(" 2:7: "), "{error}");
     }
 
     #[test]
