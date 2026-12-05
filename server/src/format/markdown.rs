@@ -341,13 +341,19 @@ fn frontmatter_ranges(
     range: Range<usize>,
     options: &FormatOptions,
 ) -> Result<Vec<Range<usize>>, String> {
+    // Lines may end with `\r\n`, `\n` or a lone `\r`.
     let block = &text[range.clone()];
-    let Some(first_newline) = block.find('\n') else {
+    let Some(first_break) = block.find(['\r', '\n']) else {
         return Ok(Vec::new());
     };
-    let body_start = range.start + first_newline + 1;
+    let break_len = if block[first_break..].starts_with("\r\n") {
+        2
+    } else {
+        1
+    };
+    let body_start = range.start + first_break + break_len;
     let body_end = text[..range.end]
-        .rfind('\n')
+        .rfind(['\r', '\n'])
         .map(|index| index + 1)
         .unwrap_or(range.end)
         .max(body_start);
@@ -362,13 +368,18 @@ fn frontmatter_ranges(
             .collect()),
         Err(error) => {
             // `error.line` counts from the first line of the YAML.
-            let line = text[..body_start].matches('\n').count() + error.line;
+            let line = line_breaks(&text[..body_start]) + error.line;
             Err(format!(
                 "left the frontmatter unconverted, invalid YAML at line {line}: {}",
                 error.message
             ))
         }
     }
+}
+
+/// The number of line breaks, counting `\r\n` as one.
+fn line_breaks(text: &str) -> usize {
+    text.matches('\n').count() + text.matches('\r').count() - text.matches("\r\n").count()
 }
 
 #[cfg(test)]
@@ -863,6 +874,11 @@ mod tests {
                 "---\r\ntitle: 題、\r\ndesc: a: b、\r\n---\r\n本文，\r\n",
                 3,
             ),
+            (
+                "---\rtitle: 題、\rdesc: a: b、\r---\r本文、\r",
+                "---\rtitle: 題、\rdesc: a: b、\r---\r本文，\r",
+                3,
+            ),
         ] {
             for flavor in [Flavor::Markdown, Flavor::Mdx] {
                 let conversion = convertible_ranges(input, flavor, &options).unwrap();
@@ -894,6 +910,24 @@ mod tests {
         let expected = "---\r\ntitle: 題，\r\n---\r\n\r\n本文，`、`です．\r\n";
         assert_eq!(md(input), expected);
         assert_eq!(mdx(input), expected);
+    }
+
+    #[test]
+    fn cr_line_endings() {
+        let input = "---\rtitle: 題、\rtags:\r  - 一、\r---\r\r本文、`、`です。\r";
+        let expected = "---\rtitle: 題，\rtags:\r  - 一，\r---\r\r本文，`、`です．\r";
+        assert_eq!(md(input), expected);
+        assert_eq!(mdx(input), expected);
+        // Mixed line endings.
+        let input = "---\r\na: x、\rb: y、\n---\n本文、\n";
+        let expected = "---\r\na: x，\rb: y，\n---\n本文，\n";
+        assert_eq!(md(input), expected);
+    }
+
+    #[test]
+    fn line_breaks() {
+        assert_eq!(super::line_breaks("a\r\nb\rc\nd"), 3);
+        assert_eq!(super::line_breaks(""), 0);
     }
 
     #[test]
