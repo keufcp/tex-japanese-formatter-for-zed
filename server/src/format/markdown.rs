@@ -114,7 +114,13 @@ fn expression_signal(value: &str, kind: &MdxExpressionKind) -> MdxSignal {
         if hides_closing_brace(value, BRACKETS) {
             return hidden_closing_brace();
         }
-        return MdxSignal::Ok;
+        // Like mdx-js, an empty expression is only allowed outside tags.
+        return match kind {
+            MdxExpressionKind::AttributeValueExpression => {
+                expression_error("Unexpected empty expression", 0)
+            }
+            _ => MdxSignal::Ok,
+        };
     }
     let (prefix, suffix) = if spread { ("({", "})") } else { ("", "") };
     let source = format!("{prefix}{value}{suffix}");
@@ -1160,6 +1166,24 @@ mod tests {
         let error = format("mdx", "<A {...a // c} />本文、\n\n次。\n", &[]).unwrap_err();
         assert!(error.contains(" 4:1: "), "{error}");
         assert!(error.contains("hides the closing brace"), "{error}");
+    }
+
+    #[test]
+    fn mdx_empty_attribute_values_are_errors() {
+        // At the start of the code, as in mdx-js 3.1.1.
+        for input in [
+            "<A b={} />本文、\n",
+            "<A b={ } />本文、\n",
+            "<A b={/* c */} />本文、\n",
+            "<A b={// c\n} />本文、\n",
+        ] {
+            let error = format("mdx", input, &[]).unwrap_err();
+            assert!(error.contains(" 1:7: "), "{input}: {error}");
+            assert!(error.contains("Unexpected empty expression"), "{error}");
+        }
+        // Empty expressions outside tags are allowed.
+        assert_eq!(mdx("{}\n\n本文、\n"), "{}\n\n本文，\n");
+        assert_eq!(mdx("本文{ }です、\n"), "本文{ }です，\n");
     }
 
     #[test]
