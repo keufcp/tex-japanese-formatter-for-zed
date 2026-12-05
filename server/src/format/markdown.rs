@@ -87,6 +87,7 @@ fn esm_signal(source: &str) -> MdxSignal {
     }
     signal(
         result.diagnostics.errors().next(),
+        source,
         source.trim_end().len(),
         0,
         "esm",
@@ -117,6 +118,7 @@ fn expression_signal(value: &str, kind: &MdxExpressionKind) -> MdxSignal {
     };
     signal(
         errors.errors().next(),
+        &source,
         prefix.len() + value.trim_end().len(),
         prefix.len(),
         "expression",
@@ -132,15 +134,18 @@ fn is_empty_code(value: &str) -> bool {
         && result.program.directives.is_empty()
 }
 
-/// Turns the first syntax error of the code into a signal for markdown-rs.
-/// `content_end` is where the code ends in the parsed source, and
-/// `prefix_len` is the length of the text added before the code.
+/// Turns the first syntax error of `source` into a signal for markdown-rs.
+/// `content_end` is where the code ends in `source`, and `prefix_len` is
+/// the length of the text added before the code.
 ///
-/// An error that reaches the end of the code means more input is needed:
+/// Only errors that cut the code short mean that more input is needed:
 /// "Expected `}` but found EOF" points at the end, and an unterminated
-/// string, template literal or comment spans up to it.
+/// string, template literal, comment or regular expression spans up to it.
+/// Other errors may also reach the end, such as `x as any` with a label over
+/// the whole expression, and they are reported where they start.
 fn signal(
     error: Option<&OxcDiagnostic>,
+    source: &str,
     content_end: usize,
     prefix_len: usize,
     rule: &str,
@@ -158,7 +163,15 @@ fn signal(
             (start, start + label.len() as usize)
         })
         .collect();
-    if spans.is_empty() || spans.iter().any(|&(_, end)| end >= content_end) {
+    // An unterminated regular expression in an expression is reported as an
+    // unexpected token from its `/` to the end.
+    let unterminated = |start: usize| {
+        error.message.starts_with("Unterminated") || source[start..].starts_with('/')
+    };
+    let needs_more = spans
+        .iter()
+        .any(|&(start, end)| start >= content_end || (end >= content_end && unterminated(start)));
+    if spans.is_empty() || needs_more {
         MdxSignal::Eof(error.message.to_string(), source_name, rule_id)
     } else {
         let offset = spans.iter().map(|&(start, _)| start).min().unwrap_or(0);
@@ -791,7 +804,8 @@ mod tests {
             "{'{'}\n\n",
             "<A b={\"}、\"} c={`{、`} {...{d: '}、'}} />本文、\n\n",
             "{/* 注、 */}\n\n",
-            "{`、${ {a: '}'}.a }`}後、\n",
+            "{`、${ {a: '}'}.a }`}後、\n\n",
+            "本文{/[}、]/.test(x)}と{a / 2}です。\n",
         );
         let expected = concat!(
             "本文{'}、'}です．\n\n",
@@ -799,7 +813,8 @@ mod tests {
             "{'{'}\n\n",
             "<A b={\"}、\"} c={`{、`} {...{d: '}、'}} />本文，\n\n",
             "{/* 注、 */}\n\n",
-            "{`、${ {a: '}'}.a }`}後，\n",
+            "{`、${ {a: '}'}.a }`}後，\n\n",
+            "本文{/[}、]/.test(x)}と{a / 2}です．\n",
         );
         assert_eq!(mdx(input), expected);
     }
@@ -848,15 +863,29 @@ mod tests {
             ("a +", &expression),
             ("\"", &value),
             ("...{a: '", &spread),
-            // An unexpected last token also reaches the end. The document
-            // still fails when no later `}` completes the expression.
-            ("1 2", &expression),
+            ("`", &expression),
+            ("/[", &expression),
+            ("<b c=\"", &expression),
         ] {
             assert_eq!(kind(source, k.clone()), "eof", "{source}");
         }
-        // Invalid code before the end.
-        assert_eq!(kind("1 2 3", expression.clone()), "error");
+        // Invalid code, also when the error reaches the end.
+        for (source, offset) in [("1 2 3", 2), ("1 2", 2), ("x as any", 0)] {
+            match expression_signal(source, &expression) {
+                MdxSignal::Error(_, at, ..) => assert_eq!(at, offset, "{source}"),
+                _ => panic!("expected an error: {source}"),
+            }
+        }
         assert_eq!(kind("a b c", spread.clone()), "error");
+        assert_eq!(kind("a b", spread.clone()), "error");
+    }
+
+    #[test]
+    fn mdx_expression_errors_point_at_the_expression() {
+        let error = format("mdx", "{x as any}\n\n本文、\n\n段落。\n", &[]).unwrap_err();
+        assert!(error.contains(" 1:2: "), "{error}");
+        let error = format("mdx", "a\n\nb {1 2}、\n\nc\n", &[]).unwrap_err();
+        assert!(error.contains(" 3:6: "), "{error}");
     }
 
     #[test]
