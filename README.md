@@ -25,7 +25,7 @@
 - `import` / `export` 文，`{式}`，JSX の属性値（MDX のみ）
 - frontmatter のキーとコメント，TOML の frontmatter（`+++`）
 
-MDX として解析できない文書（JSX のタグが閉じていないなど）は変換しない．
+Markdown／MDX として解析できない文書（MDX で JSX のタグが閉じていないなど）は変換せず，ログに警告を出す．frontmatter を YAML として解析できないときは，frontmatter だけを変換せず，ログに警告を出す．本文は変換する．
 
 ## 設定
 
