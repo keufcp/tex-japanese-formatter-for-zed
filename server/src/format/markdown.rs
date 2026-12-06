@@ -410,9 +410,15 @@ fn run_on_parser_thread<T: Send>(
     })
 }
 
+fn parse(text: &str, flavor: Flavor, literal_autolinks: bool) -> Result<Node, String> {
+    let mut options = parse_options(flavor, text);
+    options.constructs.gfm_autolink_literal = literal_autolinks;
+    markdown::to_mdast(text, &options)
+        .map_err(|message| format!("failed to parse document: {message}"))
+}
+
 fn analyze(text: &str, flavor: Flavor, options: &FormatOptions) -> Result<Conversion, String> {
-    let tree = markdown::to_mdast(text, &parse_options(flavor, text))
-        .map_err(|message| format!("failed to parse document: {message}"))?;
+    let tree = parse(text, flavor, true)?;
 
     let mut ranges = Vec::new();
     let mut warnings = Vec::new();
@@ -427,8 +433,60 @@ fn analyze(text: &str, flavor: Flavor, options: &FormatOptions) -> Result<Conver
             }
         }
     }
-    collect(&tree, text, &mut ranges);
+    let mut prose = Vec::new();
+    let mut tails = Vec::new();
+    collect(&tree, text, &mut prose, &mut tails);
+    if !tails.is_empty() {
+        prose = prose_without_literal_autolinks(text, flavor, prose, tails);
+    }
+    ranges.extend(prose);
     Ok(Conversion { ranges, warnings })
+}
+
+/// A GFM literal autolink runs up to whitespace, so it takes in what is
+/// written right after the URL: prose, as in `（https://example.com）を参照、`,
+/// but also code, math, links and MDX expressions, as in
+/// ``（https://example.com）は`、` ``. Its tail is taken as prose (see
+/// `literal_autolink_tail`), but such constructs in it are not prose to the
+/// writer, nor to a renderer without literal autolinks, such as mdx-js
+/// without remark-gfm.
+///
+/// So, when a link may take in such constructs, the document is parsed again
+/// without literal autolinks, and only what both parses take as prose is
+/// converted. If the second parse fails, the tails of such links are left
+/// unconverted.
+fn prose_without_literal_autolinks(
+    text: &str,
+    flavor: Flavor,
+    prose: Vec<Range<usize>>,
+    tails: Vec<Range<usize>>,
+) -> Vec<Range<usize>> {
+    let Ok(tree) = parse(text, flavor, false) else {
+        return prose;
+    };
+    let mut plain = Vec::new();
+    collect(&tree, text, &mut plain, &mut Vec::new());
+    let mut prose = [prose, tails].concat();
+    prose.sort_by_key(|range| range.start);
+    intersect(&prose, &plain)
+}
+
+/// The overlaps of two lists of ranges, each sorted and not overlapping.
+fn intersect(a: &[Range<usize>], b: &[Range<usize>]) -> Vec<Range<usize>> {
+    let mut overlaps = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while let (Some(x), Some(y)) = (a.get(i), b.get(j)) {
+        let overlap = x.start.max(y.start)..x.end.min(y.end);
+        if !overlap.is_empty() {
+            overlaps.push(overlap);
+        }
+        if x.end <= y.end {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    overlaps
 }
 
 fn byte_range(node: &Node) -> Option<Range<usize>> {
@@ -445,19 +503,24 @@ fn is_autolink(node: &Node, text: &str) -> bool {
 /// A GFM literal autolink, such as `https://example.com`, runs up to
 /// whitespace, so prose written right after the URL, as in
 /// `（https://example.com）を参照、`, is part of it. The link is taken to end
-/// before its first non-ASCII character, and the rest is prose. A URL may
-/// hold non-ASCII characters, as in `https://ja.wikipedia.org/wiki/句読点`,
-/// but hardly ever `、` or `。`.
+/// before its first non-ASCII character, and the rest, its tail, is prose. A
+/// URL may hold non-ASCII characters, as in
+/// `https://ja.wikipedia.org/wiki/句読点`, but hardly ever `、` or `。`.
+///
+/// Returns the tail, empty if there is none, and whether the link may take
+/// in constructs other than prose, which `prose_without_literal_autolinks`
+/// takes out. Such constructs start or end with one of `` `$[]{ ``.
 ///
 /// `<https://...>` ends at the `>`, so it is left as it is.
-fn text_after_literal_autolink(node: &Node, text: &str) -> Option<Range<usize>> {
+fn literal_autolink_tail(node: &Node, text: &str) -> Option<(Range<usize>, bool)> {
     let range = byte_range(node)?;
     let source = &text[range.clone()];
     if source.starts_with('<') {
         return None;
     }
-    let start = source.find(|c: char| !c.is_ascii())?;
-    Some(range.start + start..range.end)
+    let start = source.find(|c: char| !c.is_ascii()).unwrap_or(source.len());
+    let constructs = source.contains(['`', '$', '[', ']', '{']);
+    Some((range.start + start..range.end, constructs))
 }
 
 /// HTML elements whose content is code rather than prose.
@@ -512,9 +575,11 @@ fn has_unquoted_angle_bracket(inner: &str) -> bool {
     false
 }
 
-/// Collects the ranges of prose in the tree. The tree is walked with a stack
-/// of its own instead of recursion, so that deep nesting does not use up the
-/// call stack.
+/// Collects the ranges of prose in the tree into `ranges`, and the tails of
+/// literal autolinks that may take in other constructs into `tails` (see
+/// `literal_autolink_tail`). The tree is walked with a stack of its own
+/// instead of recursion, so that deep nesting does not use up the call
+/// stack.
 ///
 /// In Markdown, inline HTML is not a tree: `<code>a</code>` is three
 /// siblings. Siblings from the opening to the closing tag of a code element
@@ -526,7 +591,7 @@ fn has_unquoted_angle_bracket(inner: &str) -> bool {
 /// `<kbd><code></kbd>c</code>`, browsers close `code` at `</kbd>` and open it
 /// again before `c`, but `c` is converted here: such HTML is invalid, and
 /// following how browsers rebuild it is not worth the complexity.
-fn collect(root: &Node, text: &str, ranges: &mut Vec<Range<usize>>) {
+fn collect(root: &Node, text: &str, ranges: &mut Vec<Range<usize>>, tails: &mut Vec<Range<usize>>) {
     // Each entry is a list of siblings, the closing tags of code elements
     // among them, and the index of the next one to visit.
     let mut stack = vec![(std::slice::from_ref(root), HashMap::new(), 0)];
@@ -541,7 +606,7 @@ fn collect(root: &Node, text: &str, ranges: &mut Vec<Range<usize>>) {
             continue;
         }
         *index += 1;
-        if let Some(children) = visit(node, text, ranges) {
+        if let Some(children) = visit(node, text, ranges, tails) {
             stack.push((children, code_closes(children), 0));
         }
     }
@@ -579,8 +644,14 @@ fn code_tag(node: &Node) -> Option<(usize, bool)> {
     Some((element, closing))
 }
 
-/// Adds the range of a text node, and returns the children to visit next.
-fn visit<'a>(node: &'a Node, text: &str, ranges: &mut Vec<Range<usize>>) -> Option<&'a [Node]> {
+/// Adds the range of a text node or the tail of a literal autolink, and
+/// returns the children to visit next.
+fn visit<'a>(
+    node: &'a Node,
+    text: &str,
+    ranges: &mut Vec<Range<usize>>,
+    tails: &mut Vec<Range<usize>>,
+) -> Option<&'a [Node]> {
     match node {
         Node::Text(_) => {
             ranges.extend(byte_range(node));
@@ -600,7 +671,11 @@ fn visit<'a>(node: &'a Node, text: &str, ranges: &mut Vec<Range<usize>>) -> Opti
         // Handled in `convertible_ranges`.
         Node::Yaml(_) => None,
         Node::Link(_) if is_autolink(node, text) => {
-            ranges.extend(text_after_literal_autolink(node, text));
+            match literal_autolink_tail(node, text) {
+                Some((tail, true)) => tails.push(tail),
+                Some((tail, false)) if !tail.is_empty() => ranges.push(tail),
+                _ => {}
+            }
             None
         }
         // In `[label]` and `[label][]` the text is also the label that must
@@ -754,6 +829,48 @@ mod tests {
             assert_eq!(md(input), expected, "{input}");
             assert_eq!(mdx(input), expected, "{input}");
         }
+    }
+
+    #[test]
+    fn constructs_right_after_literal_autolinks_are_kept() {
+        // A literal autolink takes them in up to whitespace, but they are not
+        // prose without literal autolinks.
+        for input in [
+            "公式（https://example.com）は`、`です。\n",
+            "公式（https://example.com）は$a、b$です。\n",
+            "公式（https://example.com）は![図、](a.png)です。\n",
+            "公式（https://example.com）は[参照、]です。\n\n[参照、]: https://e.com\n",
+            "公式（https://example.com）は[^注、]です。\n\n[^注、]: 注釈\n",
+            // Also when the link is all ASCII and ends inside the construct.
+            "https://example.com/`a 、`です。\n",
+            "[参照、 https://example.com/]です。\n\n[参照、 https://example.com/]: https://e.com\n",
+        ] {
+            let expected = input.replacen("です。", "です．", 1);
+            assert_eq!(md(input), expected, "{input}");
+        }
+        // The text of a link is converted, but not its URL.
+        let input = "公式（https://example.com）は[リンク、](https://e.com/、)です。\n";
+        let expected = "公式（https://example.com）は[リンク，](https://e.com/、)です．\n";
+        assert_eq!(md(input), expected);
+        assert_eq!(
+            mdx("公式（https://example.com）は{'、'}です。\n"),
+            "公式（https://example.com）は{'、'}です．\n"
+        );
+        // Without literal autolinks, `{` starts an expression that does not
+        // end, so the tail of the link is left as it is. Others are converted.
+        assert_eq!(
+            mdx("公式（https://example.com/{a、）です。\n\n本文、https://example.com/、です。\n"),
+            "公式（https://example.com/{a、）です。\n\n本文，https://example.com/，です．\n"
+        );
+    }
+
+    #[test]
+    fn intersect() {
+        assert_eq!(
+            super::intersect(&[0..5, 7..9, 12..20], &[3..8, 8..13, 15..16, 25..30]),
+            vec![3..5, 7..8, 8..9, 12..13, 15..16]
+        );
+        assert_eq!(super::intersect(&[0..5], &[]), vec![]);
     }
 
     #[test]
