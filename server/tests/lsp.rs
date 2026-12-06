@@ -13,7 +13,8 @@ const RECEIVE_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct Client {
     child: Child,
-    stdin: ChildStdin,
+    /// `None` once the input is closed.
+    stdin: Option<ChildStdin>,
     messages: Receiver<Value>,
     next_id: u64,
     /// Messages from the server other than responses to our requests.
@@ -42,7 +43,7 @@ impl Client {
         });
         let mut client = Self {
             child,
-            stdin,
+            stdin: Some(stdin),
             messages,
             next_id: 1,
             notifications: Vec::new(),
@@ -63,8 +64,18 @@ impl Client {
 
     fn send(&mut self, message: Value) {
         let body = message.to_string();
-        write!(self.stdin, "Content-Length: {}\r\n\r\n{}", body.len(), body).unwrap();
-        self.stdin.flush().unwrap();
+        let stdin = self.stdin.as_mut().expect("the input is closed");
+        write!(stdin, "Content-Length: {}\r\n\r\n{}", body.len(), body).unwrap();
+        stdin.flush().unwrap();
+    }
+
+    /// Stops the server as a client does: `shutdown`, `exit`, and then
+    /// closing the input.
+    fn stop(&mut self) {
+        let shutdown = self.send_request("shutdown", json!(null));
+        while self.next_reply()["id"] != json!(shutdown) {}
+        self.notify("exit", json!(null));
+        self.stdin = None;
     }
 
     fn receive(&mut self) -> Value {
@@ -623,6 +634,33 @@ fn document_closed_while_formatting_is_not_formatted() {
         )
     });
     assert_eq!(response["error"]["code"], json!(-32801), "{response}");
+}
+
+#[test]
+fn server_exits_without_waiting_for_a_parse() {
+    let mut client = Client::start(json!({ "targetLanguages": ["markdown"] }));
+    // A document that takes a few seconds to parse.
+    let text = format!("{} 引用、\n", ">".repeat(20_000));
+    client.open("file:///slow.md", "markdown", &text);
+    let parse = parse_time(&mut client, "file:///slow.md");
+
+    client.send_request(
+        "textDocument/formatting",
+        formatting_params("file:///slow.md"),
+    );
+    // Let the parse start before stopping the server.
+    std::thread::sleep(parse / 4);
+    client.stop();
+
+    // The parse would take about three quarters of `parse` more.
+    let start = Instant::now();
+    while client.child.try_wait().unwrap().is_none() {
+        assert!(
+            start.elapsed() < parse / 2,
+            "the server did not exit while it parsed a document"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[test]

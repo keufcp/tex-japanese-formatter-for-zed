@@ -253,8 +253,16 @@ impl LanguageServer for Backend {
     }
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    let runtime = tokio::runtime::Runtime::new().expect("failed to start the async runtime");
+    runtime.block_on(serve());
+    // Dropping the runtime would wait for the parses still running, which
+    // cannot be stopped and may take minutes, so the server would not exit
+    // until they end.
+    runtime.shutdown_background();
+}
+
+async fn serve() {
     let stdin = tokio::io::stdin();
     let stdout = tokio::io::stdout();
 
