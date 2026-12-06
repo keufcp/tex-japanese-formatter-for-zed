@@ -472,10 +472,9 @@ fn analyze(text: &str, flavor: Flavor, options: &FormatOptions) -> Result<Conver
 ///
 /// So, when a link may take in such constructs, the document is parsed again
 /// without literal autolinks, and only what both parses take as prose is
-/// converted. If the second parse fails, what such a link takes in may run
-/// on past the link, up to the end of the paragraph or other block it is in,
-/// so the text from its tail to the end of the block is left unconverted,
-/// with a warning.
+/// converted. If the second parse fails, how the paragraph or other block
+/// such a link is in is parsed without it is unknown, so the whole block is
+/// left unconverted, with a warning.
 fn prose_without_literal_autolinks(
     text: &str,
     flavor: Flavor,
@@ -486,10 +485,7 @@ fn prose_without_literal_autolinks(
     let tree = match parse(text, flavor, false) {
         Ok(tree) => tree,
         Err(message) => {
-            let rests: Vec<Range<usize>> = links
-                .iter()
-                .map(|link| link.tail.start..link.block_end)
-                .collect();
+            let blocks: Vec<Range<usize>> = links.iter().map(|link| link.block.clone()).collect();
             let converts = |range: &Range<usize>| {
                 text[range.clone()]
                     .chars()
@@ -497,14 +493,13 @@ fn prose_without_literal_autolinks(
             };
             let mut lines: Vec<usize> = links
                 .iter()
-                .zip(&rests)
-                .filter(|(link, rest)| {
+                .filter(|link| {
                     converts(&link.tail)
-                        || intersect(&prose, std::slice::from_ref(rest))
+                        || intersect(&prose, std::slice::from_ref(&link.block))
                             .iter()
                             .any(converts)
                 })
-                .map(|(_, rest)| line_breaks(&text[..rest.start]) + 1)
+                .map(|link| line_breaks(&text[..link.block.start]) + 1)
                 .collect();
             lines.dedup();
             if !lines.is_empty() {
@@ -515,12 +510,11 @@ fn prose_without_literal_autolinks(
                     .collect::<Vec<_>>()
                     .join(", ");
                 warnings.push(format!(
-                    "left the text from URLs without `<>` to the end of their paragraphs \
-                     unconverted at {label} {lines}, \
+                    "left the paragraphs with URLs without `<>` unconverted at {label} {lines}, \
                      could not parse the document without literal autolinks: {message}"
                 ));
             }
-            return intersect(&prose, &complement(&rests, text.len()));
+            return intersect(&prose, &complement(&blocks, text.len()));
         }
     };
     let mut plain = Vec::new();
@@ -655,9 +649,8 @@ fn has_unquoted_angle_bracket(inner: &str) -> bool {
 /// `literal_autolink_tail`).
 struct LiteralAutolink {
     tail: Range<usize>,
-    /// The end of the paragraph, heading, table cell or other block the link
-    /// is in, beyond which nothing it takes in can run.
-    block_end: usize,
+    /// The paragraph, heading, table cell or other block the link is in.
+    block: Range<usize>,
 }
 
 /// Inline nodes, which are inside the same block as their parent.
@@ -695,12 +688,12 @@ fn collect(
     links: &mut Vec<LiteralAutolink>,
 ) {
     // Each entry is a list of siblings, the closing tags of code elements
-    // among them, the index of the next one to visit, and the end of the
+    // among them, the index of the next one to visit, and the range of the
     // block they are in.
-    let mut stack = vec![(std::slice::from_ref(root), HashMap::new(), 0, text.len())];
+    let mut stack = vec![(std::slice::from_ref(root), HashMap::new(), 0, 0..text.len())];
     while let Some(top) = stack.last_mut() {
-        let (siblings, closes, index, block_end) = top;
-        let block_end = *block_end;
+        let (siblings, closes, index, block) = top;
+        let block = block.clone();
         let Some(node) = siblings.get(*index) else {
             stack.pop();
             continue;
@@ -710,12 +703,12 @@ fn collect(
             continue;
         }
         *index += 1;
-        if let Some(children) = visit(node, text, block_end, ranges, links) {
-            let block_end = match byte_range(node) {
-                Some(range) if !is_inline(node) => range.end,
-                _ => block_end,
+        if let Some(children) = visit(node, text, &block, ranges, links) {
+            let block = match byte_range(node) {
+                Some(range) if !is_inline(node) => range,
+                _ => block,
             };
-            stack.push((children, code_closes(children), 0, block_end));
+            stack.push((children, code_closes(children), 0, block));
         }
     }
 }
@@ -754,11 +747,11 @@ fn code_tag(node: &Node) -> Option<(usize, bool)> {
 
 /// Adds the range of a text node or the tail of a literal autolink, or the
 /// link itself if it may take in other constructs, and returns the children
-/// to visit next. `block_end` is the end of the block the node is in.
+/// to visit next. `block` is the range of the block the node is in.
 fn visit<'a>(
     node: &'a Node,
     text: &str,
-    block_end: usize,
+    block: &Range<usize>,
     ranges: &mut Vec<Range<usize>>,
     links: &mut Vec<LiteralAutolink>,
 ) -> Option<&'a [Node]> {
@@ -782,7 +775,10 @@ fn visit<'a>(
         Node::Yaml(_) => None,
         Node::Link(_) if is_autolink(node, text) => {
             match literal_autolink_tail(node, text) {
-                Some((tail, true)) => links.push(LiteralAutolink { tail, block_end }),
+                Some((tail, true)) => links.push(LiteralAutolink {
+                    tail,
+                    block: block.clone(),
+                }),
                 Some((tail, false)) if !tail.is_empty() => ranges.push(tail),
                 _ => {}
             }
@@ -1850,61 +1846,77 @@ mod tests {
             frontmatter_exclude_keys: &[],
         };
         // Without literal autolinks, `{a b}` is an invalid expression, so the
-        // second parse fails. The text from the tails of links that may take
-        // in other constructs to the end of their paragraphs is left as it
-        // is, even for other links and links without a tail.
+        // second parse fails. The paragraphs with links that may take in other
+        // constructs are left as they are.
         for (input, expected, lines) in [
             (
-                "API（https://example.com/q={a b}）を参照、です。\n\n別の段落、です。https://x.com/`a`）後、\n",
-                "API（https://example.com/q={a b}）を参照、です。\n\n別の段落，です．https://x.com/`a`）後、\n",
+                "API（https://a.example/q={a b}）を参照、です。\n\n別の段落、です。https://a.example/`a`）後、\n",
+                "API（https://a.example/q={a b}）を参照、です。\n\n別の段落、です。https://a.example/`a`）後、\n",
                 "at lines 1, 3,",
             ),
             // Code and math that run on past the link (reported in review).
             (
-                "https://example.com/`a 、`です。 https://x.com/{a b}\n",
-                "https://example.com/`a 、`です。 https://x.com/{a b}\n",
+                "https://a.example/`a 、`です。 https://a.example/{a b}\n",
+                "https://a.example/`a 、`です。 https://a.example/{a b}\n",
                 "at line 1,",
             ),
             (
-                "https://example.com/$a 、$です。 https://x.com/{a b}\n",
-                "https://example.com/$a 、$です。 https://x.com/{a b}\n",
+                "https://a.example/$a 、$です。 https://a.example/{a b}\n",
+                "https://a.example/$a 、$です。 https://a.example/{a b}\n",
                 "at line 1,",
             ),
             (
-                "https://x.com/`a）後 、`です。 https://x.com/{a b}\n",
-                "https://x.com/`a）後 、`です。 https://x.com/{a b}\n",
+                "https://a.example/`a）後 、`です。 https://a.example/{a b}\n",
+                "https://a.example/`a）後 、`です。 https://a.example/{a b}\n",
                 "at line 1,",
             ),
-            // Up to the end of the paragraph, not of the emphasis or line.
+            // The whole paragraph, not the emphasis or line.
             (
-                "前、**https://x.com/`a** 、`です。\n\n次、https://x.com/{a b}\n",
-                "前，**https://x.com/`a** 、`です。\n\n次，https://x.com/{a b}\n",
+                "前、**https://a.example/`a** 、`です。\n\n次、https://a.example/{a b}\n",
+                "前、**https://a.example/`a** 、`です。\n\n次、https://a.example/{a b}\n",
+                "at lines 1, 3,",
+            ),
+            (
+                "前、https://a.example/`a\n、`です。\n\n次、https://a.example/{a b}\n",
+                "前、https://a.example/`a\n、`です。\n\n次、https://a.example/{a b}\n",
+                "at lines 1, 4,",
+            ),
+            (
+                "# 題、https://a.example/`a 、`です。\n\n本文、\n\n次、https://a.example/{a b}\n",
+                "# 題、https://a.example/`a 、`です。\n\n本文，\n\n次、https://a.example/{a b}\n",
+                "at lines 1, 5,",
+            ),
+            (
+                "| 表、https://a.example/`a 、` | 隣、 |\n| - | - |\n\n次、https://a.example/{a b}\n",
+                "| 表、https://a.example/`a 、` | 隣， |\n| - | - |\n\n次、https://a.example/{a b}\n",
+                "at lines 1, 4,",
+            ),
+            (
+                "公式（https://a.example/{a、）です。\n",
+                "公式（https://a.example/{a、）です。\n",
                 "at line 1,",
             ),
             (
-                "前、https://x.com/`a\n、`です。\n\n次、https://x.com/{a b}\n",
-                "前，https://x.com/`a\n、`です。\n\n次，https://x.com/{a b}\n",
+                "\u{feff}a（https://a.example/[a]）、\nb（https://a.example/`c`）、\nc https://a.example/{a b}\n",
+                "\u{feff}a（https://a.example/[a]）、\nb（https://a.example/`c`）、\nc https://a.example/{a b}\n",
                 "at line 1,",
             ),
+            // Without literal autolinks, `{a` is an unclosed expression.
             (
-                "# 題、https://x.com/`a 、`です。\n\n本文、\n\n次、https://x.com/{a b}\n",
-                "# 題，https://x.com/`a 、`です。\n\n本文，\n\n次，https://x.com/{a b}\n",
+                "本文、https://a.example/q={a\n\n次、です。\n",
+                "本文、https://a.example/q={a\n\n次，です．\n",
                 "at line 1,",
             ),
+            // A `]` in the link closes a `[` before it (reported in review).
             (
-                "| 表、https://x.com/`a 、` | 隣、 |\n| - | - |\n\n次、https://x.com/{a b}\n",
-                "| 表，https://x.com/`a 、` | 隣， |\n| - | - |\n\n次，https://x.com/{a b}\n",
-                "at line 1,",
+                "前、[公式、https://a.example/]です。\n\n次、https://b.example/{a\n\n[公式、https://a.example/]: https://c.example\n",
+                "前、[公式、https://a.example/]です。\n\n次、https://b.example/{a\n\n[公式、https://a.example/]: https://c.example\n",
+                "at lines 1, 3,",
             ),
             (
-                "公式（https://example.com/{a、）です。\n",
-                "公式（https://example.com/{a、）です。\n",
-                "at line 1,",
-            ),
-            (
-                "\u{feff}a（https://x.com/[a]）、\nb（https://x.com/`c`）、\nc https://x.com/{a b}\n",
-                "\u{feff}a（https://x.com/[a]）、\nb（https://x.com/`c`）、\nc https://x.com/{a b}\n",
-                "at lines 1, 2,",
+                "注[^注、https://a.example/]です。\n\n次、https://b.example/{a\n\n[^注、https://a.example/]: 脚注、\n",
+                "注[^注、https://a.example/]です。\n\n次、https://b.example/{a\n\n[^注、https://a.example/]: 脚注，\n",
+                "at lines 1, 3,",
             ),
         ] {
             let conversion = convertible_ranges(input, Flavor::Mdx, &options).unwrap();
@@ -1914,17 +1926,6 @@ mod tests {
             assert!(warning.contains(lines), "{warning}");
             assert!(warning.contains("without literal autolinks: "), "{warning}");
         }
-
-        // Without literal autolinks, `{a` is an unclosed expression. The link
-        // has no tail and nothing follows it in its paragraph, so nothing is
-        // left unconverted.
-        let input = "本文、https://example.com/q={a\n\n次、です。\n";
-        let conversion = convertible_ranges(input, Flavor::Mdx, &options).unwrap();
-        assert_eq!(
-            apply(input, &conversion.ranges),
-            "本文，https://example.com/q={a\n\n次，です．\n"
-        );
-        assert!(conversion.warnings.is_empty());
 
         // Nothing to convert is left unconverted (reported in review).
         for input in [
@@ -1938,11 +1939,19 @@ mod tests {
         }
 
         // The second parse succeeds.
-        let input = "公式（https://example.com）は{'、'}です。\n";
+        let input = "公式（https://a.example）は{'、'}です。\n";
         let conversion = convertible_ranges(input, Flavor::Mdx, &options).unwrap();
         assert_eq!(
             apply(input, &conversion.ranges),
-            "公式（https://example.com）は{'、'}です．\n"
+            "公式（https://a.example）は{'、'}です．\n"
+        );
+        assert!(conversion.warnings.is_empty());
+
+        let input = "前、[公式、https://a.example/]です。\n\n[公式、https://a.example/]: https://c.example\n";
+        let conversion = convertible_ranges(input, Flavor::Mdx, &options).unwrap();
+        assert_eq!(
+            apply(input, &conversion.ranges),
+            "前，[公式、https://a.example/]です．\n\n[公式、https://a.example/]: https://c.example\n"
         );
         assert!(conversion.warnings.is_empty());
     }

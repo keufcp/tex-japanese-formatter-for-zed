@@ -441,19 +441,19 @@ fn invalid_frontmatter_is_reported() {
 #[test]
 fn failed_parse_without_literal_autolinks_is_reported() {
     let mut client = Client::start(json!({ "targetLanguages": ["mdx"] }));
-    let text = "API（https://example.com/q={a b}）を参照、です。\n\n別の段落、です。https://x.com/`a`）後、\n";
+    let text = "API（https://a.example/q={a b}）を参照、です。\n\n別の段落、です。https://a.example/`a`）後、\n\n本文、です。\n";
     client.open("file:///doc.mdx", "mdx", text);
     let edits = client.format("file:///doc.mdx");
-    // The text from each link to the end of its paragraph is left as it is.
+    // The paragraphs with the links are left as they are.
     assert_eq!(
         apply(text, &edits),
-        "API（https://example.com/q={a b}）を参照、です。\n\n別の段落，です．https://x.com/`a`）後、\n"
+        "API（https://a.example/q={a b}）を参照、です。\n\n別の段落、です。https://a.example/`a`）後、\n\n本文，です．\n"
     );
     let warning = client.expect_warning();
     assert!(warning.starts_with("file:///doc.mdx: "), "{warning}");
     assert!(
         warning.contains(
-            "unconverted at lines 1, 3, could not parse the document without literal autolinks: 1:32:"
+            "unconverted at lines 1, 3, could not parse the document without literal autolinks: 1:30:"
         ),
         "{warning}"
     );
