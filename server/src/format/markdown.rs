@@ -442,6 +442,24 @@ fn is_autolink(node: &Node, text: &str) -> bool {
     byte_range(node).is_some_and(|range| !text[range].starts_with('['))
 }
 
+/// A GFM literal autolink, such as `https://example.com`, runs up to
+/// whitespace, so prose written right after the URL, as in
+/// `（https://example.com）を参照、`, is part of it. The link is taken to end
+/// before its first non-ASCII character, and the rest is prose. A URL may
+/// hold non-ASCII characters, as in `https://ja.wikipedia.org/wiki/句読点`,
+/// but hardly ever `、` or `。`.
+///
+/// `<https://...>` ends at the `>`, so it is left as it is.
+fn text_after_literal_autolink(node: &Node, text: &str) -> Option<Range<usize>> {
+    let range = byte_range(node)?;
+    let source = &text[range.clone()];
+    if source.starts_with('<') {
+        return None;
+    }
+    let start = source.find(|c: char| !c.is_ascii())?;
+    Some(range.start + start..range.end)
+}
+
 /// HTML elements whose content is code rather than prose.
 const CODE_ELEMENTS: [&str; 6] = ["code", "kbd", "samp", "pre", "script", "style"];
 
@@ -581,7 +599,10 @@ fn visit<'a>(node: &'a Node, text: &str, ranges: &mut Vec<Range<usize>>) -> Opti
         }
         // Handled in `convertible_ranges`.
         Node::Yaml(_) => None,
-        Node::Link(_) if is_autolink(node, text) => None,
+        Node::Link(_) if is_autolink(node, text) => {
+            ranges.extend(text_after_literal_autolink(node, text));
+            None
+        }
         // In `[label]` and `[label][]` the text is also the label that must
         // match the definition, so converting it would break the link.
         Node::LinkReference(reference)
@@ -703,9 +724,36 @@ mod tests {
     #[test]
     fn links_convert_text_but_not_urls() {
         let input = "[リンク、です](https://例え.jp/a、b \"題、\")と<https://example.com/、>と https://example.com/、x。\n";
-        // A GFM literal autolink runs up to whitespace, so `、x。` is part of the URL.
-        let expected = "[リンク，です](https://例え.jp/a、b \"題、\")と<https://example.com/、>と https://example.com/、x。\n";
+        // A GFM literal autolink runs up to whitespace, but `、x。` is prose.
+        let expected = "[リンク，です](https://例え.jp/a、b \"題、\")と<https://example.com/、>と https://example.com/，x．\n";
         assert_eq!(md(input), expected);
+    }
+
+    #[test]
+    fn prose_right_after_literal_autolinks_is_converted() {
+        for (input, expected) in [
+            (
+                "詳細は公式サイト（https://example.com）を参照、次に進む。\n",
+                "詳細は公式サイト（https://example.com）を参照，次に進む．\n",
+            ),
+            (
+                "詳細は https://example.com/、を参照。\n",
+                "詳細は https://example.com/，を参照．\n",
+            ),
+            ("www.example.com、です。\n", "www.example.com，です．\n"),
+            (
+                "https://ja.wikipedia.org/wiki/句読点、を参照。\n",
+                "https://ja.wikipedia.org/wiki/句読点，を参照．\n",
+            ),
+            // The ASCII part of the link is left as it is.
+            (
+                "https://example.com/a?q=1,2.、です。\n",
+                "https://example.com/a?q=1,2.，です．\n",
+            ),
+        ] {
+            assert_eq!(md(input), expected, "{input}");
+            assert_eq!(mdx(input), expected, "{input}");
+        }
     }
 
     #[test]
