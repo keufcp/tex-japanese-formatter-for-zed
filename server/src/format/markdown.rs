@@ -13,7 +13,7 @@ use oxc_diagnostics::OxcDiagnostic;
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType, Span};
 
-use super::{Conversion, FormatOptions, yaml};
+use super::{Conversion, FormatOptions, replacement, yaml};
 
 #[derive(Debug, Clone, Copy)]
 pub enum Flavor {
@@ -490,10 +490,20 @@ fn prose_without_literal_autolinks(
                 .iter()
                 .map(|link| link.tail.start..link.block_end)
                 .collect();
+            let converts = |range: &Range<usize>| {
+                text[range.clone()]
+                    .chars()
+                    .any(|c| replacement(c).is_some())
+            };
             let mut lines: Vec<usize> = links
                 .iter()
                 .zip(&rests)
-                .filter(|(link, rest)| !link.tail.is_empty() || overlaps(&prose, rest))
+                .filter(|(link, rest)| {
+                    converts(&link.tail)
+                        || intersect(&prose, std::slice::from_ref(rest))
+                            .iter()
+                            .any(converts)
+                })
                 .map(|(_, rest)| line_breaks(&text[..rest.start]) + 1)
                 .collect();
             lines.dedup();
@@ -519,14 +529,6 @@ fn prose_without_literal_autolinks(
     let mut prose: Vec<Range<usize>> = prose.into_iter().chain(tails).collect();
     prose.sort_by_key(|range| range.start);
     intersect(&prose, &plain)
-}
-
-/// Whether any of `ranges`, sorted and not overlapping, overlaps `range`.
-fn overlaps(ranges: &[Range<usize>], range: &Range<usize>) -> bool {
-    let first = ranges.partition_point(|r| r.end <= range.start);
-    ranges
-        .get(first)
-        .is_some_and(|r| r.start < range.end && !range.is_empty())
 }
 
 /// The parts of `0..len` that none of `ranges`, sorted by start, covers.
@@ -1877,22 +1879,22 @@ mod tests {
             (
                 "前、**https://x.com/`a** 、`です。\n\n次、https://x.com/{a b}\n",
                 "前，**https://x.com/`a** 、`です。\n\n次，https://x.com/{a b}\n",
-                "at lines 1, 3,",
+                "at line 1,",
             ),
             (
                 "前、https://x.com/`a\n、`です。\n\n次、https://x.com/{a b}\n",
                 "前，https://x.com/`a\n、`です。\n\n次，https://x.com/{a b}\n",
-                "at lines 1, 4,",
+                "at line 1,",
             ),
             (
                 "# 題、https://x.com/`a 、`です。\n\n本文、\n\n次、https://x.com/{a b}\n",
                 "# 題，https://x.com/`a 、`です。\n\n本文，\n\n次，https://x.com/{a b}\n",
-                "at lines 1, 5,",
+                "at line 1,",
             ),
             (
                 "| 表、https://x.com/`a 、` | 隣、 |\n| - | - |\n\n次、https://x.com/{a b}\n",
                 "| 表，https://x.com/`a 、` | 隣， |\n| - | - |\n\n次，https://x.com/{a b}\n",
-                "at lines 1, 4,",
+                "at line 1,",
             ),
             (
                 "公式（https://example.com/{a、）です。\n",
@@ -1923,6 +1925,17 @@ mod tests {
             "本文，https://example.com/q={a\n\n次，です．\n"
         );
         assert!(conversion.warnings.is_empty());
+
+        // Nothing to convert is left unconverted (reported in review).
+        for input in [
+            "See https://a.example/{a b} for details.\n",
+            "本文 https://a.example/{a b} です\n",
+            "本文，https://a.example/{a b}です．\n",
+        ] {
+            let conversion = convertible_ranges(input, Flavor::Mdx, &options).unwrap();
+            assert_eq!(apply(input, &conversion.ranges), input);
+            assert!(conversion.warnings.is_empty(), "{input}");
+        }
 
         // The second parse succeeds.
         let input = "公式（https://example.com）は{'、'}です。\n";
