@@ -305,15 +305,19 @@ fn signal(
         .collect();
     // An unterminated regular expression in an expression is reported as an
     // unexpected token from its `/` to the end, and so is an unterminated
-    // string where a property key is expected, as in `{ 'a`.
-    let unterminated = |start: usize| {
-        error.message.starts_with("Unterminated") || source[start..].starts_with(['/', '\'', '"'])
+    // string where a property key is expected, as in `{ 'a`. A closed
+    // string, as in `{a 'b'}`, is an error where it is.
+    let unterminated = |start: usize, end: usize| {
+        let label = source.get(start..end).unwrap_or(&source[start..]);
+        error.message.starts_with("Unterminated")
+            || label.starts_with('/')
+            || (label.starts_with(['\'', '"']) && !closes_string(label))
     };
     let needs_more = spans.iter().any(|&(start, end)| match code {
         Code::Esm { at_end } => !at_end && end >= content_end,
         Code::Expression { closing_brace } => {
             closing_brace != Some(start)
-                && (start >= content_end || (end >= content_end && unterminated(start)))
+                && (start >= content_end || (end >= content_end && unterminated(start, end)))
         }
     });
     if spans.is_empty() || needs_more {
@@ -327,6 +331,22 @@ fn signal(
             rule_id,
         )
     }
+}
+
+/// Whether the string literal that `label` starts with is closed in it.
+fn closes_string(label: &str) -> bool {
+    let mut chars = label.chars();
+    let Some(quote) = chars.next() else {
+        return false;
+    };
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            chars.next();
+        } else if c == quote {
+            return true;
+        }
+    }
+    false
 }
 
 /// The stack size of the thread that parses a document.
@@ -1126,6 +1146,16 @@ mod tests {
         assert!(error.contains(" 3:6: "), "{error}");
         let error = format("mdx", "<A {...} />本文、\n\n次。\n", &[]).unwrap_err();
         assert!(error.contains(" 1:8: "), "{error}");
+        // A closed string at the end of the code is where the error is.
+        // Columns count bytes.
+        for input in [
+            "本文{a 'b'}です、\n\n段落、\n\n段落、\n",
+            "本文{a \"b\"}です、\n\n段落、\n\n段落、\n",
+            "本文{a 'b\\'c'}です、\n\n段落、\n\n段落、\n",
+        ] {
+            let error = format("mdx", input, &[]).unwrap_err();
+            assert!(error.contains(" 1:10: "), "{error}");
+        }
     }
 
     #[test]
