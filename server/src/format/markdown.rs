@@ -453,10 +453,10 @@ fn analyze(text: &str, flavor: Flavor, options: &FormatOptions) -> Result<Conver
         }
     }
     let mut prose = Vec::new();
-    let mut tails = Vec::new();
-    collect(&tree, text, &mut prose, &mut tails);
-    if !tails.is_empty() {
-        prose = prose_without_literal_autolinks(text, flavor, prose, tails, &mut warnings);
+    let mut links = Vec::new();
+    collect(&tree, text, &mut prose, &mut links);
+    if !links.is_empty() {
+        prose = prose_without_literal_autolinks(text, flavor, prose, links, &mut warnings);
     }
     ranges.extend(prose);
     Ok(Conversion { ranges, warnings })
@@ -472,22 +472,29 @@ fn analyze(text: &str, flavor: Flavor, options: &FormatOptions) -> Result<Conver
 ///
 /// So, when a link may take in such constructs, the document is parsed again
 /// without literal autolinks, and only what both parses take as prose is
-/// converted. If the second parse fails, the tails of such links are left
-/// unconverted, with a warning.
+/// converted. If the second parse fails, what such a link takes in may run
+/// on past the link, up to the end of the paragraph or other block it is in,
+/// so the text from its tail to the end of the block is left unconverted,
+/// with a warning.
 fn prose_without_literal_autolinks(
     text: &str,
     flavor: Flavor,
     prose: Vec<Range<usize>>,
-    tails: Vec<Range<usize>>,
+    links: Vec<LiteralAutolink>,
     warnings: &mut Vec<String>,
 ) -> Vec<Range<usize>> {
     let tree = match parse(text, flavor, false) {
         Ok(tree) => tree,
         Err(message) => {
-            let mut lines: Vec<usize> = tails
+            let rests: Vec<Range<usize>> = links
                 .iter()
-                .filter(|tail| !tail.is_empty())
-                .map(|tail| line_breaks(&text[..tail.start]) + 1)
+                .map(|link| link.tail.start..link.block_end)
+                .collect();
+            let mut lines: Vec<usize> = links
+                .iter()
+                .zip(&rests)
+                .filter(|(link, rest)| !link.tail.is_empty() || overlaps(&prose, rest))
+                .map(|(_, rest)| line_breaks(&text[..rest.start]) + 1)
                 .collect();
             lines.dedup();
             if !lines.is_empty() {
@@ -498,18 +505,44 @@ fn prose_without_literal_autolinks(
                     .collect::<Vec<_>>()
                     .join(", ");
                 warnings.push(format!(
-                    "left the text right after URLs without `<>` unconverted at {label} {lines}, \
+                    "left the text from URLs without `<>` to the end of their paragraphs \
+                     unconverted at {label} {lines}, \
                      could not parse the document without literal autolinks: {message}"
                 ));
             }
-            return prose;
+            return intersect(&prose, &complement(&rests, text.len()));
         }
     };
     let mut plain = Vec::new();
     collect(&tree, text, &mut plain, &mut Vec::new());
-    let mut prose = [prose, tails].concat();
+    let tails = links.into_iter().map(|link| link.tail);
+    let mut prose: Vec<Range<usize>> = prose.into_iter().chain(tails).collect();
     prose.sort_by_key(|range| range.start);
     intersect(&prose, &plain)
+}
+
+/// Whether any of `ranges`, sorted and not overlapping, overlaps `range`.
+fn overlaps(ranges: &[Range<usize>], range: &Range<usize>) -> bool {
+    let first = ranges.partition_point(|r| r.end <= range.start);
+    ranges
+        .get(first)
+        .is_some_and(|r| r.start < range.end && !range.is_empty())
+}
+
+/// The parts of `0..len` that none of `ranges`, sorted by start, covers.
+fn complement(ranges: &[Range<usize>], len: usize) -> Vec<Range<usize>> {
+    let mut gaps = Vec::new();
+    let mut start = 0;
+    for range in ranges {
+        if start < range.start {
+            gaps.push(start..range.start);
+        }
+        start = start.max(range.end);
+    }
+    if start < len {
+        gaps.push(start..len);
+    }
+    gaps
 }
 
 /// The overlaps of two lists of ranges, each sorted and not overlapping.
@@ -616,11 +649,32 @@ fn has_unquoted_angle_bracket(inner: &str) -> bool {
     false
 }
 
-/// Collects the ranges of prose in the tree into `ranges`, and the tails of
-/// literal autolinks that may take in other constructs into `tails` (see
-/// `literal_autolink_tail`). The tree is walked with a stack of its own
-/// instead of recursion, so that deep nesting does not use up the call
-/// stack.
+/// A GFM literal autolink that may take in constructs other than prose (see
+/// `literal_autolink_tail`).
+struct LiteralAutolink {
+    tail: Range<usize>,
+    /// The end of the paragraph, heading, table cell or other block the link
+    /// is in, beyond which nothing it takes in can run.
+    block_end: usize,
+}
+
+/// Inline nodes, which are inside the same block as their parent.
+fn is_inline(node: &Node) -> bool {
+    matches!(
+        node,
+        Node::Emphasis(_)
+            | Node::Strong(_)
+            | Node::Delete(_)
+            | Node::Link(_)
+            | Node::LinkReference(_)
+            | Node::MdxJsxTextElement(_)
+    )
+}
+
+/// Collects the ranges of prose in the tree into `ranges`, and the literal
+/// autolinks that may take in other constructs into `links`. The tree is
+/// walked with a stack of its own instead of recursion, so that deep nesting
+/// does not use up the call stack.
 ///
 /// In Markdown, inline HTML is not a tree: `<code>a</code>` is three
 /// siblings. Siblings from the opening to the closing tag of a code element
@@ -632,12 +686,19 @@ fn has_unquoted_angle_bracket(inner: &str) -> bool {
 /// `<kbd><code></kbd>c</code>`, browsers close `code` at `</kbd>` and open it
 /// again before `c`, but `c` is converted here: such HTML is invalid, and
 /// following how browsers rebuild it is not worth the complexity.
-fn collect(root: &Node, text: &str, ranges: &mut Vec<Range<usize>>, tails: &mut Vec<Range<usize>>) {
+fn collect(
+    root: &Node,
+    text: &str,
+    ranges: &mut Vec<Range<usize>>,
+    links: &mut Vec<LiteralAutolink>,
+) {
     // Each entry is a list of siblings, the closing tags of code elements
-    // among them, and the index of the next one to visit.
-    let mut stack = vec![(std::slice::from_ref(root), HashMap::new(), 0)];
+    // among them, the index of the next one to visit, and the end of the
+    // block they are in.
+    let mut stack = vec![(std::slice::from_ref(root), HashMap::new(), 0, text.len())];
     while let Some(top) = stack.last_mut() {
-        let (siblings, closes, index) = top;
+        let (siblings, closes, index, block_end) = top;
+        let block_end = *block_end;
         let Some(node) = siblings.get(*index) else {
             stack.pop();
             continue;
@@ -647,8 +708,12 @@ fn collect(root: &Node, text: &str, ranges: &mut Vec<Range<usize>>, tails: &mut 
             continue;
         }
         *index += 1;
-        if let Some(children) = visit(node, text, ranges, tails) {
-            stack.push((children, code_closes(children), 0));
+        if let Some(children) = visit(node, text, block_end, ranges, links) {
+            let block_end = match byte_range(node) {
+                Some(range) if !is_inline(node) => range.end,
+                _ => block_end,
+            };
+            stack.push((children, code_closes(children), 0, block_end));
         }
     }
 }
@@ -685,13 +750,15 @@ fn code_tag(node: &Node) -> Option<(usize, bool)> {
     Some((element, closing))
 }
 
-/// Adds the range of a text node or the tail of a literal autolink, and
-/// returns the children to visit next.
+/// Adds the range of a text node or the tail of a literal autolink, or the
+/// link itself if it may take in other constructs, and returns the children
+/// to visit next. `block_end` is the end of the block the node is in.
 fn visit<'a>(
     node: &'a Node,
     text: &str,
+    block_end: usize,
     ranges: &mut Vec<Range<usize>>,
-    tails: &mut Vec<Range<usize>>,
+    links: &mut Vec<LiteralAutolink>,
 ) -> Option<&'a [Node]> {
     match node {
         Node::Text(_) => {
@@ -713,7 +780,7 @@ fn visit<'a>(
         Node::Yaml(_) => None,
         Node::Link(_) if is_autolink(node, text) => {
             match literal_autolink_tail(node, text) {
-                Some((tail, true)) => tails.push(tail),
+                Some((tail, true)) => links.push(LiteralAutolink { tail, block_end }),
                 Some((tail, false)) if !tail.is_empty() => ranges.push(tail),
                 _ => {}
             }
@@ -1781,13 +1848,51 @@ mod tests {
             frontmatter_exclude_keys: &[],
         };
         // Without literal autolinks, `{a b}` is an invalid expression, so the
-        // second parse fails. The tails of links that may take in other
-        // constructs are left as they are, even those of other links.
+        // second parse fails. The text from the tails of links that may take
+        // in other constructs to the end of their paragraphs is left as it
+        // is, even for other links and links without a tail.
         for (input, expected, lines) in [
             (
                 "API（https://example.com/q={a b}）を参照、です。\n\n別の段落、です。https://x.com/`a`）後、\n",
-                "API（https://example.com/q={a b}）を参照，です．\n\n別の段落，です．https://x.com/`a`）後、\n",
-                "at line 3,",
+                "API（https://example.com/q={a b}）を参照、です。\n\n別の段落，です．https://x.com/`a`）後、\n",
+                "at lines 1, 3,",
+            ),
+            // Code and math that run on past the link (reported in review).
+            (
+                "https://example.com/`a 、`です。 https://x.com/{a b}\n",
+                "https://example.com/`a 、`です。 https://x.com/{a b}\n",
+                "at line 1,",
+            ),
+            (
+                "https://example.com/$a 、$です。 https://x.com/{a b}\n",
+                "https://example.com/$a 、$です。 https://x.com/{a b}\n",
+                "at line 1,",
+            ),
+            (
+                "https://x.com/`a）後 、`です。 https://x.com/{a b}\n",
+                "https://x.com/`a）後 、`です。 https://x.com/{a b}\n",
+                "at line 1,",
+            ),
+            // Up to the end of the paragraph, not of the emphasis or line.
+            (
+                "前、**https://x.com/`a** 、`です。\n\n次、https://x.com/{a b}\n",
+                "前，**https://x.com/`a** 、`です。\n\n次，https://x.com/{a b}\n",
+                "at lines 1, 3,",
+            ),
+            (
+                "前、https://x.com/`a\n、`です。\n\n次、https://x.com/{a b}\n",
+                "前，https://x.com/`a\n、`です。\n\n次，https://x.com/{a b}\n",
+                "at lines 1, 4,",
+            ),
+            (
+                "# 題、https://x.com/`a 、`です。\n\n本文、\n\n次、https://x.com/{a b}\n",
+                "# 題，https://x.com/`a 、`です。\n\n本文，\n\n次，https://x.com/{a b}\n",
+                "at lines 1, 5,",
+            ),
+            (
+                "| 表、https://x.com/`a 、` | 隣、 |\n| - | - |\n\n次、https://x.com/{a b}\n",
+                "| 表，https://x.com/`a 、` | 隣， |\n| - | - |\n\n次，https://x.com/{a b}\n",
+                "at lines 1, 4,",
             ),
             (
                 "公式（https://example.com/{a、）です。\n",
@@ -1808,13 +1913,14 @@ mod tests {
             assert!(warning.contains("without literal autolinks: "), "{warning}");
         }
 
-        // The link ends at the space and has no tail, so nothing is left
-        // unconverted.
-        let input = "本文、https://example.com/q={a b}\n";
+        // Without literal autolinks, `{a` is an unclosed expression. The link
+        // has no tail and nothing follows it in its paragraph, so nothing is
+        // left unconverted.
+        let input = "本文、https://example.com/q={a\n\n次、です。\n";
         let conversion = convertible_ranges(input, Flavor::Mdx, &options).unwrap();
         assert_eq!(
             apply(input, &conversion.ranges),
-            "本文，https://example.com/q={a b}\n"
+            "本文，https://example.com/q={a\n\n次，です．\n"
         );
         assert!(conversion.warnings.is_empty());
 
