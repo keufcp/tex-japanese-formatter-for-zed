@@ -55,11 +55,18 @@ Markdown／MDX として解析できない文書（MDX で JSX のタグが閉�
 
 ### 他のフォーマッタと併用する
 
-他の言語サーバや Prettier などを使う言語では，このフォーマッタを明示的に指定する．
+Markdown や MDX など，Prettier や他の言語サーバを使う言語では，このフォーマッタを明示的に指定する．
 
 ```json
 {
   "languages": {
+    "Markdown": {
+      "format_on_save": "on",
+      "formatter": [
+        "prettier",
+        { "language_server": { "name": "tex-japanese-formatter" } }
+      ]
+    },
     "MDX": {
       "format_on_save": "on",
       "formatter": [
