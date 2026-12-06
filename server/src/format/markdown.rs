@@ -289,9 +289,10 @@ fn signal(
         })
         .collect();
     // An unterminated regular expression in an expression is reported as an
-    // unexpected token from its `/` to the end.
+    // unexpected token from its `/` to the end, and so is an unterminated
+    // string where a property key is expected, as in `{ 'a`.
     let unterminated = |start: usize| {
-        error.message.starts_with("Unterminated") || source[start..].starts_with('/')
+        error.message.starts_with("Unterminated") || source[start..].starts_with(['/', '\'', '"'])
     };
     let needs_more = spans.iter().any(|&(start, end)| match code {
         Code::Esm { at_end } => !at_end && end >= content_end,
@@ -1015,7 +1016,8 @@ mod tests {
             "<A b={\"}、\"} c={`{、`} {...{d: '}、'}} {...{e: {f: [1]}}} />本文、\n\n",
             "{/* 注、 */}\n\n",
             "{`、${ {a: '}'}.a }`}後、\n\n",
-            "本文{/[}、]/.test(x)}と{a / 2}です。\n",
+            "本文{/[}、]/.test(x)}と{a / 2}です。\n\n",
+            "本文{{ 'a}、': 1, \"b}\": 2 }['a}、']}です。\n",
         );
         let expected = concat!(
             "本文{'}、'}です．\n\n",
@@ -1024,7 +1026,8 @@ mod tests {
             "<A b={\"}、\"} c={`{、`} {...{d: '}、'}} {...{e: {f: [1]}}} />本文，\n\n",
             "{/* 注、 */}\n\n",
             "{`、${ {a: '}'}.a }`}後，\n\n",
-            "本文{/[}、]/.test(x)}と{a / 2}です．\n",
+            "本文{/[}、]/.test(x)}と{a / 2}です．\n\n",
+            "本文{{ 'a}、': 1, \"b}\": 2 }['a}、']}です．\n",
         );
         assert_eq!(mdx(input), expected);
     }
