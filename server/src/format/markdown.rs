@@ -1,0 +1,1809 @@
+//! Markdown and MDX: only prose (mdast `Text` nodes) and frontmatter values
+//! are converted. Code, math, HTML, ESM, expressions, JSX attributes and URLs
+//! are left untouched.
+
+use std::collections::HashMap;
+use std::ops::Range;
+
+use markdown::mdast::{Node, ReferenceKind};
+use markdown::{Constructs, MdxExpressionKind, MdxSignal, ParseOptions};
+use oxc_allocator::Allocator;
+use oxc_ast::ast::{Expression, ObjectPropertyKind};
+use oxc_diagnostics::OxcDiagnostic;
+use oxc_parser::Parser;
+use oxc_span::{GetSpan, SourceType, Span};
+
+use super::{Conversion, FormatOptions, yaml};
+
+#[derive(Debug, Clone, Copy)]
+pub enum Flavor {
+    Markdown,
+    Mdx,
+}
+
+fn parse_options(flavor: Flavor, text: &str) -> ParseOptions {
+    let base = match flavor {
+        Flavor::Markdown => Constructs::gfm(),
+        Flavor::Mdx => Constructs {
+            mdx_esm: true,
+            mdx_expression_flow: true,
+            mdx_expression_text: true,
+            mdx_jsx_flow: true,
+            mdx_jsx_text: true,
+            ..Constructs::gfm()
+        },
+    };
+    let constructs = match flavor {
+        Flavor::Markdown => base,
+        // MDX does not support raw HTML, indented code or `<url>` autolinks.
+        Flavor::Mdx => Constructs {
+            autolink: false,
+            code_indented: false,
+            html_flow: false,
+            html_text: false,
+            ..base
+        },
+    };
+
+    ParseOptions {
+        constructs: Constructs {
+            frontmatter: true,
+            math_flow: true,
+            math_text: true,
+            ..constructs
+        },
+        // ESM is only recognised when a parse function is given.
+        mdx_esm_parse: matches!(flavor, Flavor::Mdx).then(|| {
+            // The callback outlives `text`, so it holds a copy.
+            let document = text.trim_end().to_string();
+            Box::new(move |source: &str| esm_signal(source, || ends(&document, source))) as Box<_>
+        }),
+        // Without a parse function, an expression ends at the `}` that
+        // balances the braces, even if it is inside a string or a comment.
+        mdx_expression_parse: matches!(flavor, Flavor::Mdx)
+            .then(|| Box::new(expression_signal) as Box<_>),
+        ..ParseOptions::gfm()
+    }
+}
+
+/// Whether the lines of `source` end `document`, which is trimmed at the end.
+/// Only then can the ESM block not go on, as no lines are left to add.
+///
+/// markdown-rs passes the code without its position, so a block earlier in
+/// the document may have the same text as the end of it. ESM is only at the
+/// top level, so `source` is the last block only if it appears nowhere else.
+/// Otherwise the block is taken to go on, and an error in it is reported at
+/// the end of the document rather than where it is.
+fn ends(document: &str, source: &str) -> bool {
+    let source = source.trim_end();
+    let end = document.len() - source.len().min(document.len());
+    document.find(source) == Some(end) && (end == 0 || document[..end].ends_with(['\n', '\r']))
+}
+
+/// Parses an MDX ESM block (`import` / `export`) with a JavaScript parser.
+///
+/// markdown-rs calls this at each blank line. If the code ends in the middle
+/// of a statement (e.g. a blank line inside an exported function), `Eof`
+/// asks it to feed more lines. `at_end` tells that the block ends the
+/// document, so that no lines are left to feed. It searches the document,
+/// so it is only called for code with an error.
+fn esm_signal(source: &str, at_end: impl FnOnce() -> bool) -> MdxSignal {
+    let allocator = Allocator::default();
+    let result = Parser::new(&allocator, source, SourceType::jsx()).parse();
+    // Like mdx-js, only import and export declarations are allowed, so that
+    // a JSX line right after an `import` line is not taken as code.
+    if result.diagnostics.errors().next().is_none()
+        && let Some(statement) = result
+            .program
+            .body
+            .iter()
+            .find(|statement| !statement.is_module_declaration())
+    {
+        return MdxSignal::Error(
+            "unexpected statement in ESM: only import and export declarations are allowed"
+                .to_string(),
+            statement.span().start as usize,
+            Box::new("tex-japanese-formatter".to_string()),
+            Box::new("esm".to_string()),
+        );
+    }
+    let Some(error) = result.diagnostics.errors().next() else {
+        return MdxSignal::Ok;
+    };
+    signal(
+        Some(error),
+        source,
+        source.trim_end().len(),
+        0,
+        Code::Esm { at_end: at_end() },
+    )
+}
+
+/// Parses an MDX expression (`{...}` and the expressions of JSX attributes)
+/// with a JavaScript parser.
+///
+/// markdown-rs calls this at each `}`. If the `}` is inside a string, a
+/// comment or nested braces, `Eof` asks it to read on to the next `}`.
+fn expression_signal(value: &str, kind: &MdxExpressionKind) -> MdxSignal {
+    // `{...props}` in a tag is a spread, parsed as an object literal.
+    //
+    // Like mdx-js, markdown-rs checks whether a line in a paragraph starts a
+    // flow expression, and passes a spread on a later line of an inline tag,
+    // as in `本文<A\n  {...props} />`, as a plain expression. Both reject it.
+    let spread = matches!(kind, MdxExpressionKind::AttributeExpression);
+    // The code alone may be complete when it ends in a line comment, as in
+    // `{a // c}`. It is wrapped in brackets to find such a comment.
+    const BRACKETS: (&str, &str) = ("[", "]");
+    if !spread && is_empty_code(value) {
+        if hides_closing_brace(value, BRACKETS) {
+            return hidden_closing_brace();
+        }
+        // Like mdx-js, an empty expression is only allowed outside tags.
+        return match kind {
+            MdxExpressionKind::AttributeValueExpression => {
+                expression_error("Unexpected empty expression", 0)
+            }
+            _ => MdxSignal::Ok,
+        };
+    }
+    let (prefix, suffix) = if spread { ("({", "})") } else { ("", "") };
+    let source = format!("{prefix}{value}{suffix}");
+    let allocator = Allocator::default();
+    let errors = match Parser::new(&allocator, &source, SourceType::jsx()).parse_expression() {
+        Ok(expression) if spread => return spread_signal(&expression, prefix.len()),
+        Ok(_) if hides_closing_brace(value, BRACKETS) => return hidden_closing_brace(),
+        Ok(_) => return MdxSignal::Ok,
+        Err(errors) => errors,
+    };
+    if spread && hides_closing_brace(value, (prefix, suffix)) {
+        return hidden_closing_brace();
+    }
+    signal(
+        errors.errors().next(),
+        &source,
+        prefix.len() + value.trim_end().len(),
+        prefix.len(),
+        Code::Expression {
+            closing_brace: spread.then(|| prefix.len() + value.len()),
+        },
+    )
+}
+
+/// Checks that a spread attribute, parsed as an object literal, holds exactly
+/// one spread, as mdx-js does. `prefix_len` is the length of the `({` added
+/// before the code.
+fn spread_signal(expression: &Expression, prefix_len: usize) -> MdxSignal {
+    let Expression::ObjectExpression(object) = expression.without_parentheses() else {
+        unreachable!("a spread is parsed as an object literal");
+    };
+    let at = |span: Span| (span.start as usize).saturating_sub(prefix_len);
+    match object.properties.as_slice() {
+        [] => expression_error("Unexpected empty expression", 0),
+        [ObjectPropertyKind::SpreadProperty(_)] => MdxSignal::Ok,
+        [ObjectPropertyKind::ObjectProperty(property), ..] => expression_error(
+            "Unexpected `Property` in code: only spread elements are supported",
+            at(property.span),
+        ),
+        [_, extra, ..] => expression_error(
+            "Unexpected extra content in spread: only a single spread is supported",
+            at(extra.span()),
+        ),
+    }
+}
+
+/// An error in an expression, `offset` bytes into its code.
+fn expression_error(reason: &str, offset: usize) -> MdxSignal {
+    MdxSignal::Error(
+        reason.to_string(),
+        offset,
+        Box::new("tex-japanese-formatter".to_string()),
+        Box::new("expression".to_string()),
+    )
+}
+
+/// Whether the code ends in a line comment, so that the `}` after it in the
+/// document is part of the comment, as in `{a // c}`. The code is wrapped
+/// in `prefix` and `suffix`, and the comment hides the suffix if the code
+/// only parses with a line break before it.
+fn hides_closing_brace(value: &str, (prefix, suffix): (&str, &str)) -> bool {
+    let parses = |source: String| {
+        let allocator = Allocator::default();
+        Parser::new(&allocator, &source, SourceType::jsx())
+            .parse_expression()
+            .is_ok()
+    };
+    value.contains("//")
+        && !parses(format!("{prefix}{value}{suffix}"))
+        && parses(format!("{prefix}{value}\n{suffix}"))
+}
+
+/// Asks markdown-rs to read on to the next `}`, as mdx-js does, when the
+/// `}` is in a line comment. If there is none, markdown-rs reports this at
+/// the end of the document.
+fn hidden_closing_brace() -> MdxSignal {
+    MdxSignal::Eof(
+        "Unexpected line comment in expression: it hides the closing brace".to_string(),
+        Box::new("tex-japanese-formatter".to_string()),
+        Box::new("expression".to_string()),
+    )
+}
+
+/// Whether the code has only whitespace and comments, as in `{/* note */}`.
+fn is_empty_code(value: &str) -> bool {
+    // Comments start with `/`. Other code is not parsed here, as markdown-rs
+    // passes the code again at each `}` of a long expression.
+    let code = value.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    if !code.is_empty() && !code.starts_with('/') {
+        return false;
+    }
+    let allocator = Allocator::default();
+    let result = Parser::new(&allocator, value, SourceType::jsx()).parse();
+    result.diagnostics.is_empty()
+        && result.program.body.is_empty()
+        && result.program.directives.is_empty()
+}
+
+/// The kind of code given to `signal`. It decides which errors mean that
+/// more input is needed, because markdown-rs reads on differently after
+/// `Eof`.
+#[derive(Clone, Copy)]
+enum Code {
+    /// After `Eof`, markdown-rs adds the lines up to the next blank line and
+    /// asks again. An error that is not caused by the missing input then no
+    /// longer reaches the end, and is reported where it is. So any error that
+    /// reaches the end asks for more input, such as text in JSX, which oxc
+    /// reports as an unexpected token up to the end.
+    ///
+    /// At the end of the document, markdown-rs would report `Eof` at the end
+    /// rather than where the error is, so every error is reported where it
+    /// is.
+    Esm { at_end: bool },
+    /// After `Eof`, markdown-rs reads on to the next `}`, and if there is
+    /// none, reports the error at the end of the document. So only errors
+    /// that cut the code short ask for more input: "Expected `}` but found
+    /// EOF" points at the end, and an unterminated string, template literal,
+    /// comment or regular expression spans up to it. Other errors may also
+    /// reach the end, such as `x as any` with a label over the whole
+    /// expression, and they are reported where they start.
+    Expression {
+        /// Where the `}` added after a spread (`({...props})`) is in the
+        /// source. It stands for the `}` that ends the expression in the
+        /// document, so an error there, as in `{...}`, is in the document
+        /// too.
+        closing_brace: Option<usize>,
+    },
+}
+
+/// Turns the first syntax error of `source` into a signal for markdown-rs.
+/// `content_end` is where the code ends in `source`, and `prefix_len` is
+/// the length of the text added before the code.
+fn signal(
+    error: Option<&OxcDiagnostic>,
+    source: &str,
+    content_end: usize,
+    prefix_len: usize,
+    code: Code,
+) -> MdxSignal {
+    let Some(error) = error else {
+        return MdxSignal::Ok;
+    };
+    let source_name = Box::new("tex-japanese-formatter".to_string());
+    let rule_id = Box::new(
+        match code {
+            Code::Esm { .. } => "esm",
+            Code::Expression { .. } => "expression",
+        }
+        .to_string(),
+    );
+    let spans: Vec<(usize, usize)> = error
+        .labels
+        .iter()
+        .map(|label| {
+            let start = label.offset() as usize;
+            (start, start + label.len() as usize)
+        })
+        .collect();
+    // An unterminated regular expression in an expression is reported as an
+    // unexpected token from its `/` to the end, and so is an unterminated
+    // string where a property key is expected, as in `{ 'a`. A closed
+    // string, as in `{a 'b'}`, is an error where it is.
+    let unterminated = |start: usize, end: usize| {
+        let label = source.get(start..end).unwrap_or(&source[start..]);
+        error.message.starts_with("Unterminated")
+            || label.starts_with('/')
+            || (label.starts_with(['\'', '"']) && !closes_string(label))
+    };
+    let needs_more = spans.iter().any(|&(start, end)| match code {
+        Code::Esm { at_end } => !at_end && end >= content_end,
+        Code::Expression { closing_brace } => {
+            closing_brace != Some(start)
+                && (start >= content_end || (end >= content_end && unterminated(start, end)))
+        }
+    });
+    if spans.is_empty() || needs_more {
+        MdxSignal::Eof(error.message.to_string(), source_name, rule_id)
+    } else {
+        let offset = spans.iter().map(|&(start, _)| start).min().unwrap_or(0);
+        MdxSignal::Error(
+            error.message.to_string(),
+            offset.saturating_sub(prefix_len),
+            source_name,
+            rule_id,
+        )
+    }
+}
+
+/// Whether the string literal that `label` starts with is closed in it.
+fn closes_string(label: &str) -> bool {
+    let mut chars = label.chars();
+    let Some(quote) = chars.next() else {
+        return false;
+    };
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            chars.next();
+        } else if c == quote {
+            return true;
+        }
+    }
+    false
+}
+
+/// The stack size of the thread that parses a document.
+///
+/// markdown-rs recurses once per level of nesting (block quotes, emphasis,
+/// JSX elements, ...), using about 300 bytes per level in release builds.
+/// A stack overflow aborts the process rather than panicking, and the stack
+/// of the thread that handles requests (1 MiB for the main thread on
+/// Windows) overflows at a few thousand levels. 256 MiB lasts for about a
+/// million levels, deeper than markdown-rs can parse in practical time: its
+/// time grows with the square of the depth, and 80,000 levels take minutes.
+/// Only the pages in use take memory.
+///
+/// Where the system counts the whole stack as committed memory, such as Linux
+/// with `vm.overcommit_memory=2`, the thread may fail to start. Then a 16 MiB
+/// stack is tried, which lasts for about 50,000 levels.
+const PARSER_STACK_SIZES: [usize; 2] = [256 << 20, 16 << 20];
+
+pub fn convertible_ranges(
+    text: &str,
+    flavor: Flavor,
+    options: &FormatOptions,
+) -> Result<Conversion, String> {
+    // mdx-js drops a byte order mark at the start, but markdown-rs keeps it
+    // and then does not take an `import` or `export` on the first line as
+    // ESM. The document is parsed without it.
+    let bom = if text.starts_with('\u{feff}') {
+        '\u{feff}'.len_utf8()
+    } else {
+        0
+    };
+    let mut conversion = run_on_parser_thread(&PARSER_STACK_SIZES, || {
+        analyze(&text[bom..], flavor, options)
+    })?;
+    for range in &mut conversion.ranges {
+        range.start += bom;
+        range.end += bom;
+    }
+    Ok(conversion)
+}
+
+/// Runs `parse` on a thread with the first of `stack_sizes` that it can start
+/// with.
+fn run_on_parser_thread<T: Send>(
+    stack_sizes: &[usize],
+    parse: impl Fn() -> Result<T, String> + Sync,
+) -> Result<T, String> {
+    std::thread::scope(|scope| {
+        let mut spawn_error = None;
+        let parser = stack_sizes.iter().find_map(|&stack_size| {
+            std::thread::Builder::new()
+                .name("markdown-parser".to_string())
+                .stack_size(stack_size)
+                .spawn_scoped(scope, &parse)
+                .map_err(|error| spawn_error = Some(error))
+                .ok()
+        });
+        let parser = parser.ok_or_else(|| {
+            let error = spawn_error.map_or_else(|| "no stack size".to_string(), |e| e.to_string());
+            format!("failed to parse document: could not start the parser thread: {error}")
+        })?;
+        // markdown-rs 1.0.0 panics on some unfinished documents, such as a
+        // fenced code block in a list item followed by an ordered list. A
+        // panic is treated as a parse failure, so that the server keeps
+        // responding.
+        parser.join().unwrap_or_else(|payload| {
+            let reason = payload
+                .downcast_ref::<&str>()
+                .map(|message| message.to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic".to_string());
+            Err(format!(
+                "failed to parse document: the parser panicked: {reason}"
+            ))
+        })
+    })
+}
+
+fn parse(text: &str, flavor: Flavor, literal_autolinks: bool) -> Result<Node, String> {
+    let mut options = parse_options(flavor, text);
+    options.constructs.gfm_autolink_literal = literal_autolinks;
+    markdown::to_mdast(text, &options)
+        .map_err(|message| format!("failed to parse document: {message}"))
+}
+
+fn analyze(text: &str, flavor: Flavor, options: &FormatOptions) -> Result<Conversion, String> {
+    let tree = parse(text, flavor, true)?;
+
+    let mut ranges = Vec::new();
+    let mut warnings = Vec::new();
+    // Frontmatter is only at the start of the document, a child of the root.
+    for node in tree.children().into_iter().flatten() {
+        if let Node::Yaml(_) = node
+            && let Some(range) = byte_range(node)
+        {
+            match frontmatter_ranges(text, range, options) {
+                Ok(values) => ranges.extend(values),
+                Err(warning) => warnings.push(warning),
+            }
+        }
+    }
+    let mut prose = Vec::new();
+    let mut tails = Vec::new();
+    collect(&tree, text, &mut prose, &mut tails);
+    if !tails.is_empty() {
+        prose = prose_without_literal_autolinks(text, flavor, prose, tails);
+    }
+    ranges.extend(prose);
+    Ok(Conversion { ranges, warnings })
+}
+
+/// A GFM literal autolink runs up to whitespace, so it takes in what is
+/// written right after the URL: prose, as in `（https://example.com）を参照、`,
+/// but also code, math, links and MDX expressions, as in
+/// ``（https://example.com）は`、` ``. Its tail is taken as prose (see
+/// `literal_autolink_tail`), but such constructs in it are not prose to the
+/// writer, nor to a renderer without literal autolinks, such as mdx-js
+/// without remark-gfm.
+///
+/// So, when a link may take in such constructs, the document is parsed again
+/// without literal autolinks, and only what both parses take as prose is
+/// converted. If the second parse fails, the tails of such links are left
+/// unconverted.
+fn prose_without_literal_autolinks(
+    text: &str,
+    flavor: Flavor,
+    prose: Vec<Range<usize>>,
+    tails: Vec<Range<usize>>,
+) -> Vec<Range<usize>> {
+    let Ok(tree) = parse(text, flavor, false) else {
+        return prose;
+    };
+    let mut plain = Vec::new();
+    collect(&tree, text, &mut plain, &mut Vec::new());
+    let mut prose = [prose, tails].concat();
+    prose.sort_by_key(|range| range.start);
+    intersect(&prose, &plain)
+}
+
+/// The overlaps of two lists of ranges, each sorted and not overlapping.
+fn intersect(a: &[Range<usize>], b: &[Range<usize>]) -> Vec<Range<usize>> {
+    let mut overlaps = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while let (Some(x), Some(y)) = (a.get(i), b.get(j)) {
+        let overlap = x.start.max(y.start)..x.end.min(y.end);
+        if !overlap.is_empty() {
+            overlaps.push(overlap);
+        }
+        if x.end <= y.end {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    overlaps
+}
+
+fn byte_range(node: &Node) -> Option<Range<usize>> {
+    node.position()
+        .map(|position| position.start.offset..position.end.offset)
+}
+
+/// `<https://...>` and GFM literal autolinks show the URL itself as text.
+/// Unlike `[text](url)`, their source does not start with `[`.
+fn is_autolink(node: &Node, text: &str) -> bool {
+    byte_range(node).is_some_and(|range| !text[range].starts_with('['))
+}
+
+/// A GFM literal autolink, such as `https://example.com`, runs up to
+/// whitespace, so prose written right after the URL, as in
+/// `（https://example.com）を参照、`, is part of it. The link is taken to end
+/// before its first non-ASCII character, and the rest, its tail, is prose. A
+/// URL may hold non-ASCII characters, as in
+/// `https://ja.wikipedia.org/wiki/句読点`, but hardly ever `、` or `。`.
+///
+/// Returns the tail, empty if there is none, and whether the link may take
+/// in constructs other than prose, which `prose_without_literal_autolinks`
+/// takes out. Such constructs start or end with one of `` `$[]{ ``.
+///
+/// `<https://...>` ends at the `>`, so it is left as it is.
+fn literal_autolink_tail(node: &Node, text: &str) -> Option<(Range<usize>, bool)> {
+    let range = byte_range(node)?;
+    let source = &text[range.clone()];
+    if source.starts_with('<') {
+        return None;
+    }
+    let start = source.find(|c: char| !c.is_ascii()).unwrap_or(source.len());
+    let constructs = source.contains(['`', '$', '[', ']', '{']);
+    Some((range.start + start..range.end, constructs))
+}
+
+/// HTML elements whose content is code rather than prose.
+const CODE_ELEMENTS: [&str; 6] = ["code", "kbd", "samp", "pre", "script", "style"];
+
+fn is_code_element(name: &str) -> bool {
+    CODE_ELEMENTS.contains(&name)
+}
+
+/// For an inline HTML tag such as `<code class="x">` or `</code>`, returns
+/// the lowercase tag name and whether it is a closing tag. Comments and other
+/// HTML, including whole HTML blocks such as `<pre>x</pre>`, return `None`.
+///
+/// Browsers ignore the `/` at the end of a tag, so `<code/>` opens a `code`
+/// element as `<code>` does. Only void elements such as `<br/>` have no
+/// content, and none of them is a code element.
+fn html_tag(html: &str) -> Option<(String, bool)> {
+    let inner = html.strip_prefix('<')?.strip_suffix('>')?;
+    if has_unquoted_angle_bracket(inner) {
+        return None;
+    }
+    let inner = inner.strip_suffix('/').unwrap_or(inner);
+    let (closing, inner) = match inner.strip_prefix('/') {
+        Some(rest) => (true, rest),
+        None => (false, inner),
+    };
+    // CommonMark tag names are `[A-Za-z][A-Za-z0-9-]*`, so `code-note` is
+    // not `code`.
+    let name: String = inner
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .collect();
+    if name.is_empty() {
+        return None;
+    }
+    Some((name.to_ascii_lowercase(), closing))
+}
+
+/// Whether `<` or `>` appears outside quoted attribute values, i.e. the HTML
+/// is more than a single tag.
+fn has_unquoted_angle_bracket(inner: &str) -> bool {
+    let mut quote = None;
+    for c in inner.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None if c == '<' || c == '>' => return true,
+            None => {}
+        }
+    }
+    false
+}
+
+/// Collects the ranges of prose in the tree into `ranges`, and the tails of
+/// literal autolinks that may take in other constructs into `tails` (see
+/// `literal_autolink_tail`). The tree is walked with a stack of its own
+/// instead of recursion, so that deep nesting does not use up the call
+/// stack.
+///
+/// In Markdown, inline HTML is not a tree: `<code>a</code>` is three
+/// siblings. Siblings from the opening to the closing tag of a code element
+/// are skipped. An opening tag without a closing tag among the later siblings
+/// is ignored, so that a missing or misplaced closing tag does not hide the
+/// rest of the text.
+///
+/// Tags are matched by name only. With misnested tags such as
+/// `<kbd><code></kbd>c</code>`, browsers close `code` at `</kbd>` and open it
+/// again before `c`, but `c` is converted here: such HTML is invalid, and
+/// following how browsers rebuild it is not worth the complexity.
+fn collect(root: &Node, text: &str, ranges: &mut Vec<Range<usize>>, tails: &mut Vec<Range<usize>>) {
+    // Each entry is a list of siblings, the closing tags of code elements
+    // among them, and the index of the next one to visit.
+    let mut stack = vec![(std::slice::from_ref(root), HashMap::new(), 0)];
+    while let Some(top) = stack.last_mut() {
+        let (siblings, closes, index) = top;
+        let Some(node) = siblings.get(*index) else {
+            stack.pop();
+            continue;
+        };
+        if let Some(&close) = closes.get(index) {
+            *index = close + 1;
+            continue;
+        }
+        *index += 1;
+        if let Some(children) = visit(node, text, ranges, tails) {
+            stack.push((children, code_closes(children), 0));
+        }
+    }
+}
+
+/// Maps the index of each opening tag of a code element among `siblings` to
+/// the index of its closing tag. Tags are matched by name, nested ones
+/// included, in one pass so that many unclosed tags do not take quadratic
+/// time.
+fn code_closes(siblings: &[Node]) -> HashMap<usize, usize> {
+    let mut closes = HashMap::new();
+    // The unclosed opening tags of each code element, innermost last.
+    let mut open: [Vec<usize>; CODE_ELEMENTS.len()] = Default::default();
+    for (index, sibling) in siblings.iter().enumerate() {
+        let Some((element, closing)) = code_tag(sibling) else {
+            continue;
+        };
+        if !closing {
+            open[element].push(index);
+        } else if let Some(opening) = open[element].pop() {
+            closes.insert(opening, index);
+        }
+    }
+    closes
+}
+
+/// The index of the element in `CODE_ELEMENTS` and whether it is a closing
+/// tag, for an HTML node that is a single tag of a code element.
+fn code_tag(node: &Node) -> Option<(usize, bool)> {
+    let Node::Html(html) = node else {
+        return None;
+    };
+    let (name, closing) = html_tag(&html.value)?;
+    let element = CODE_ELEMENTS.iter().position(|&code| code == name)?;
+    Some((element, closing))
+}
+
+/// Adds the range of a text node or the tail of a literal autolink, and
+/// returns the children to visit next.
+fn visit<'a>(
+    node: &'a Node,
+    text: &str,
+    ranges: &mut Vec<Range<usize>>,
+    tails: &mut Vec<Range<usize>>,
+) -> Option<&'a [Node]> {
+    match node {
+        Node::Text(_) => {
+            ranges.extend(byte_range(node));
+            None
+        }
+        // MDX: `<code>`, `<kbd>`, ... are elements whose content is code.
+        Node::MdxJsxTextElement(element)
+            if element.name.as_deref().is_some_and(is_code_element) =>
+        {
+            None
+        }
+        Node::MdxJsxFlowElement(element)
+            if element.name.as_deref().is_some_and(is_code_element) =>
+        {
+            None
+        }
+        // Handled in `convertible_ranges`.
+        Node::Yaml(_) => None,
+        Node::Link(_) if is_autolink(node, text) => {
+            match literal_autolink_tail(node, text) {
+                Some((tail, true)) => tails.push(tail),
+                Some((tail, false)) if !tail.is_empty() => ranges.push(tail),
+                _ => {}
+            }
+            None
+        }
+        // In `[label]` and `[label][]` the text is also the label that must
+        // match the definition, so converting it would break the link.
+        Node::LinkReference(reference)
+            if matches!(
+                reference.reference_kind,
+                ReferenceKind::Shortcut | ReferenceKind::Collapsed
+            ) =>
+        {
+            None
+        }
+        // Leaves that are not prose.
+        Node::Code(_)
+        | Node::InlineCode(_)
+        | Node::Math(_)
+        | Node::InlineMath(_)
+        | Node::Html(_)
+        | Node::MdxjsEsm(_)
+        | Node::MdxFlowExpression(_)
+        | Node::MdxTextExpression(_)
+        | Node::Toml(_)
+        | Node::Image(_)
+        | Node::ImageReference(_)
+        | Node::Definition(_)
+        | Node::FootnoteReference(_)
+        | Node::Break(_)
+        | Node::ThematicBreak(_) => None,
+        _ => node.children().map(Vec::as_slice),
+    }
+}
+
+/// `range` covers the whole frontmatter including both `---` fences.
+/// If the frontmatter is not valid YAML, returns a warning to report.
+fn frontmatter_ranges(
+    text: &str,
+    range: Range<usize>,
+    options: &FormatOptions,
+) -> Result<Vec<Range<usize>>, String> {
+    // Lines may end with `\r\n`, `\n` or a lone `\r`.
+    let block = &text[range.clone()];
+    let Some((first_break, break_len)) = yaml::line_break(block) else {
+        return Ok(Vec::new());
+    };
+    let body_start = range.start + first_break + break_len;
+    let body_end = text[..range.end]
+        .rfind(['\r', '\n'])
+        .map(|index| index + 1)
+        .unwrap_or(range.end)
+        .max(body_start);
+
+    match yaml::value_ranges(
+        &text[body_start..body_end],
+        options.frontmatter_exclude_keys,
+    ) {
+        Ok(values) => Ok(values
+            .into_iter()
+            .map(|value| value.start + body_start..value.end + body_start)
+            .collect()),
+        Err(error) => {
+            // `error.line` counts from the first line of the YAML.
+            let line = line_breaks(&text[..body_start]) + error.line;
+            Err(format!(
+                "left the frontmatter unconverted, invalid YAML at line {line}: {}",
+                error.message
+            ))
+        }
+    }
+}
+
+/// The number of line breaks, counting `\r\n` as one.
+fn line_breaks(text: &str) -> usize {
+    text.matches('\n').count() + text.matches('\r').count() - text.matches("\r\n").count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::run_on_parser_thread;
+    use crate::format::format;
+
+    fn md(text: &str) -> String {
+        format("markdown", text, &[]).unwrap()
+    }
+
+    fn mdx(text: &str) -> String {
+        format("mdx", text, &[]).unwrap()
+    }
+
+    #[test]
+    fn converts_prose() {
+        let input = "# 見出し、です。\n\n本文、*強調、*と**太字。**\n\n- 項目、1\n> 引用、です。\n";
+        let expected =
+            "# 見出し，です．\n\n本文，*強調，*と**太字．**\n\n- 項目，1\n> 引用，です．\n";
+        assert_eq!(md(input), expected);
+        assert_eq!(mdx(input), expected);
+    }
+
+    #[test]
+    fn keeps_code() {
+        let input = "本文、`コード、`です。\n\n```js\nconst s = \"、。\";\n```\n\n~~~\n、\n~~~\n";
+        let expected =
+            "本文，`コード、`です．\n\n```js\nconst s = \"、。\";\n```\n\n~~~\n、\n~~~\n";
+        assert_eq!(md(input), expected);
+        assert_eq!(mdx(input), expected);
+    }
+
+    #[test]
+    fn keeps_indented_code_in_markdown() {
+        let input = "本文、です。\n\n    コード、です。\n";
+        assert_eq!(md(input), "本文，です．\n\n    コード、です。\n");
+    }
+
+    #[test]
+    fn keeps_math() {
+        let input = "式$a、b$と、\n\n$$\nf(x)、g(x)\n$$\n";
+        let expected = "式$a、b$と，\n\n$$\nf(x)、g(x)\n$$\n";
+        assert_eq!(md(input), expected);
+        assert_eq!(mdx(input), expected);
+    }
+
+    #[test]
+    fn links_convert_text_but_not_urls() {
+        let input = "[リンク、です](https://例え.jp/a、b \"題、\")と<https://example.com/、>と https://example.com/、x。\n";
+        // A GFM literal autolink runs up to whitespace, but `、x。` is prose.
+        let expected = "[リンク，です](https://例え.jp/a、b \"題、\")と<https://example.com/、>と https://example.com/，x．\n";
+        assert_eq!(md(input), expected);
+    }
+
+    #[test]
+    fn prose_right_after_literal_autolinks_is_converted() {
+        for (input, expected) in [
+            (
+                "詳細は公式サイト（https://example.com）を参照、次に進む。\n",
+                "詳細は公式サイト（https://example.com）を参照，次に進む．\n",
+            ),
+            (
+                "詳細は https://example.com/、を参照。\n",
+                "詳細は https://example.com/，を参照．\n",
+            ),
+            ("www.example.com、です。\n", "www.example.com，です．\n"),
+            (
+                "https://ja.wikipedia.org/wiki/句読点、を参照。\n",
+                "https://ja.wikipedia.org/wiki/句読点，を参照．\n",
+            ),
+            // The ASCII part of the link is left as it is.
+            (
+                "https://example.com/a?q=1,2.、です。\n",
+                "https://example.com/a?q=1,2.，です．\n",
+            ),
+        ] {
+            assert_eq!(md(input), expected, "{input}");
+            assert_eq!(mdx(input), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn constructs_right_after_literal_autolinks_are_kept() {
+        // A literal autolink takes them in up to whitespace, but they are not
+        // prose without literal autolinks.
+        for input in [
+            "公式（https://example.com）は`、`です。\n",
+            "公式（https://example.com）は$a、b$です。\n",
+            "公式（https://example.com）は![図、](a.png)です。\n",
+            "公式（https://example.com）は[参照、]です。\n\n[参照、]: https://e.com\n",
+            "公式（https://example.com）は[^注、]です。\n\n[^注、]: 注釈\n",
+            // Also when the link is all ASCII and ends inside the construct.
+            "https://example.com/`a 、`です。\n",
+            "[参照、 https://example.com/]です。\n\n[参照、 https://example.com/]: https://e.com\n",
+        ] {
+            let expected = input.replacen("です。", "です．", 1);
+            assert_eq!(md(input), expected, "{input}");
+        }
+        // The text of a link is converted, but not its URL.
+        let input = "公式（https://example.com）は[リンク、](https://e.com/、)です。\n";
+        let expected = "公式（https://example.com）は[リンク，](https://e.com/、)です．\n";
+        assert_eq!(md(input), expected);
+        assert_eq!(
+            mdx("公式（https://example.com）は{'、'}です。\n"),
+            "公式（https://example.com）は{'、'}です．\n"
+        );
+        // Without literal autolinks, `{` starts an expression that does not
+        // end, so the tail of the link is left as it is. Others are converted.
+        assert_eq!(
+            mdx("公式（https://example.com/{a、）です。\n\n本文、https://example.com/、です。\n"),
+            "公式（https://example.com/{a、）です。\n\n本文，https://example.com/，です．\n"
+        );
+    }
+
+    #[test]
+    fn intersect() {
+        assert_eq!(
+            super::intersect(&[0..5, 7..9, 12..20], &[3..8, 8..13, 15..16, 25..30]),
+            vec![3..5, 7..8, 8..9, 12..13, 15..16]
+        );
+        assert_eq!(super::intersect(&[0..5], &[]), vec![]);
+    }
+
+    #[test]
+    fn keeps_image_alt_and_definitions() {
+        let input = "![図、1](a.png)\n\n[参照、]: https://example.com/、\n\n本文、[参照、]です。\n";
+        let expected =
+            "![図、1](a.png)\n\n[参照、]: https://example.com/、\n\n本文，[参照、]です．\n";
+        assert_eq!(md(input), expected);
+    }
+
+    #[test]
+    fn reference_labels_are_untouched() {
+        // Shortcut and collapsed references use their text as the label.
+        let input = "[参照、]と[参照、][]と[文字、][参照、]。\n\n[参照、]: https://e.com\n";
+        // Only the text of a full reference is converted.
+        let expected = "[参照、]と[参照、][]と[文字，][参照、]．\n\n[参照、]: https://e.com\n";
+        assert_eq!(md(input), expected);
+        assert_eq!(mdx(input), expected);
+    }
+
+    #[test]
+    fn keeps_html_in_markdown() {
+        let input = "<div title=\"、\">\n、\n</div>\n\n本文<span>、</span>。\n";
+        let expected = "<div title=\"、\">\n、\n</div>\n\n本文<span>，</span>．\n";
+        assert_eq!(md(input), expected);
+    }
+
+    #[test]
+    fn keeps_inline_code_elements_in_markdown() {
+        let input = concat!(
+            "本文<code>a、b</code>です。\n\n",
+            "<kbd>、</kbd>と<script>a、</script>と<CODE class=\"x\">、</CODE>。\n\n",
+            "<code>x<b>、</b>y</code>後、\n\n",
+            "改行<br/>、と<span>、</span>。\n",
+        );
+        let expected = concat!(
+            "本文<code>a、b</code>です．\n\n",
+            "<kbd>、</kbd>と<script>a、</script>と<CODE class=\"x\">、</CODE>．\n\n",
+            "<code>x<b>、</b>y</code>後，\n\n",
+            "改行<br/>，と<span>，</span>．\n",
+        );
+        assert_eq!(md(input), expected);
+    }
+
+    #[test]
+    fn keeps_code_elements_in_mdx() {
+        let input = concat!(
+            "本文<code>a、b</code>です。\n\n",
+            "<pre>\n  a、b\n</pre>\n\n",
+            "<Code>部品、</Code>と<kbd>、</kbd>。\n",
+        );
+        // `Code` is a component, not the HTML element, so its text is prose.
+        let expected = concat!(
+            "本文<code>a、b</code>です．\n\n",
+            "<pre>\n  a、b\n</pre>\n\n",
+            "<Code>部品，</Code>と<kbd>、</kbd>．\n",
+        );
+        assert_eq!(mdx(input), expected);
+    }
+
+    #[test]
+    fn html_tag_names() {
+        use super::html_tag;
+        assert_eq!(html_tag("<code>"), Some(("code".into(), false)));
+        assert_eq!(html_tag("</CODE>"), Some(("code".into(), true)));
+        assert_eq!(html_tag("<code class=\"x\">"), Some(("code".into(), false)));
+        assert_eq!(html_tag("<br/>"), Some(("br".into(), false)));
+        assert_eq!(html_tag("<code/>"), Some(("code".into(), false)));
+        assert_eq!(html_tag("<!-- c -->"), None);
+        assert_eq!(html_tag("<code-note>"), Some(("code-note".into(), false)));
+        assert_eq!(
+            html_tag("<code title=\"a>b\" data-x='<'>"),
+            Some(("code".into(), false))
+        );
+        assert_eq!(html_tag("<pre>x</pre>"), None);
+        assert_eq!(html_tag("<script>\nlet a = 1;\n</script>"), None);
+    }
+
+    #[test]
+    fn code_html_blocks_do_not_hide_later_text() {
+        let input = concat!(
+            "<pre>x、</pre>\n\n",
+            "本文、です。\n\n",
+            "<pre><code>x、</code></pre>\n\n",
+            "<script>\nlet a = '、';\n</script>\n\n",
+            "> <pre>x</pre>\n>\n> 引用、です。\n\n",
+            "- <pre>x</pre>\n\n  項目、です。\n\n",
+            "外、\n",
+        );
+        let expected = concat!(
+            "<pre>x、</pre>\n\n",
+            "本文，です．\n\n",
+            "<pre><code>x、</code></pre>\n\n",
+            "<script>\nlet a = '、';\n</script>\n\n",
+            "> <pre>x</pre>\n>\n> 引用，です．\n\n",
+            "- <pre>x</pre>\n\n  項目，です．\n\n",
+            "外，\n",
+        );
+        assert_eq!(md(input), expected);
+    }
+
+    #[test]
+    fn unclosed_code_elements_do_not_hide_later_text() {
+        // The closing tag is in a later paragraph, is missing, or is inside
+        // emphasis: none of them is a sibling of the opening tag.
+        assert_eq!(
+            md("<code>\n\n例、</code>\n\n後半、です。\n"),
+            "<code>\n\n例，</code>\n\n後半，です．\n"
+        );
+        assert_eq!(md("<kbd>\n\n本文、です。\n"), "<kbd>\n\n本文，です．\n");
+        assert_eq!(
+            md("<code>a *b、</code>* c、\n"),
+            "<code>a *b，</code>* c，\n"
+        );
+        assert_eq!(md("前、</code>後、\n"), "前，</code>後，\n");
+    }
+
+    #[test]
+    fn code_elements_are_matched_by_name_and_depth() {
+        let input = concat!(
+            "<code>a、<code>b、</code>c、</code>後、\n\n",
+            // At the start of a line, `<pre` would begin an HTML block.
+            "前<pre>a、<code>b、</code>c、</pre>後、\n\n",
+            "<code>\n\n</code>\n\n本文、\n",
+        );
+        let expected = concat!(
+            "<code>a、<code>b、</code>c、</code>後，\n\n",
+            "前<pre>a、<code>b、</code>c、</pre>後，\n\n",
+            "<code>\n\n</code>\n\n本文，\n",
+        );
+        assert_eq!(md(input), expected);
+    }
+
+    #[test]
+    fn code_elements_overlapping_others_are_matched_by_name() {
+        // `</kbd>` closes a tag that is skipped with the `<code>` element.
+        assert_eq!(
+            md("前<code>a、<kbd>b、</code>c、</kbd>後、\n"),
+            "前<code>a、<kbd>b、</code>c，</kbd>後，\n"
+        );
+    }
+
+    #[test]
+    fn misnested_code_elements_are_matched_by_name_only() {
+        // Browsers show `c、` in a `code` element opened again after
+        // `</kbd>`, but it is converted, as `collect` explains.
+        assert_eq!(
+            md("前<kbd>a、<code>b、</kbd>c、</code>後、\n"),
+            "前<kbd>a、<code>b、</kbd>c，</code>後，\n"
+        );
+    }
+
+    #[test]
+    fn self_closing_code_tags_open_code_elements() {
+        // Browsers show `a、` inside the `code` element.
+        assert_eq!(
+            md("本文<code/>a、</code>後、\n"),
+            "本文<code/>a、</code>後，\n"
+        );
+        assert_eq!(
+            md("本文<code />a、</code>後、\n"),
+            "本文<code />a、</code>後，\n"
+        );
+        // Without a closing tag, the rest is converted as with `<code>`.
+        assert_eq!(md("本文<code/>a、\n"), "本文<code/>a，\n");
+    }
+
+    #[test]
+    fn many_unclosed_code_elements_take_linear_time() {
+        // Matching each opening tag by scanning the later siblings took
+        // seconds here, and minutes in debug builds.
+        let unclosed = "前<code>".repeat(20_000);
+        assert_eq!(
+            md(&format!("{unclosed}<code>a、</code>本文、\n")),
+            format!("{unclosed}<code>a、</code>本文，\n")
+        );
+    }
+
+    #[test]
+    fn custom_elements_are_not_code_elements() {
+        assert_eq!(
+            md("前<code-note>注意、です。</code-note>後、\n"),
+            "前<code-note>注意，です．</code-note>後，\n"
+        );
+    }
+
+    #[test]
+    fn tables_and_footnotes() {
+        let input = "| 見出し、 | b |\n| --- | --- |\n| セル、 | `、` |\n\n注釈[^1]。\n\n[^1]: 脚注、です。\n";
+        let expected = "| 見出し， | b |\n| --- | --- |\n| セル， | `、` |\n\n注釈[^1]．\n\n[^1]: 脚注，です．\n";
+        assert_eq!(md(input), expected);
+    }
+
+    #[test]
+    fn mdx_keeps_esm_expressions_and_attributes() {
+        let input = concat!(
+            "import { Callout } from './callout、.js'\n",
+            "export const meta = { title: '題、' }\n",
+            "\n",
+            "本文、{'式、'}です。\n",
+            "\n",
+            "{/* コメント、 */}\n",
+            "\n",
+            "<Callout title=\"概要、\" note={'、'}>\n",
+            "  中身、です。\n",
+            "</Callout>\n",
+            "\n",
+            "文中<Tag value=\"、\">タグ、</Tag>です。\n",
+        );
+        let expected = concat!(
+            "import { Callout } from './callout、.js'\n",
+            "export const meta = { title: '題、' }\n",
+            "\n",
+            "本文，{'式、'}です．\n",
+            "\n",
+            "{/* コメント、 */}\n",
+            "\n",
+            "<Callout title=\"概要、\" note={'、'}>\n",
+            "  中身，です．\n",
+            "</Callout>\n",
+            "\n",
+            "文中<Tag value=\"、\">タグ，</Tag>です．\n",
+        );
+        assert_eq!(mdx(input), expected);
+    }
+
+    #[test]
+    fn mdx_esm_spanning_blank_lines() {
+        let input = concat!(
+            "export function f() {\n",
+            "  const a = '、'\n",
+            "\n",
+            "  return `${a}。`\n",
+            "}\n",
+            "\n",
+            "本文、です。\n",
+            "\n",
+            "import x from \"、\" // 注、\n",
+            "\n",
+            "後半、\n",
+        );
+        let expected = concat!(
+            "export function f() {\n",
+            "  const a = '、'\n",
+            "\n",
+            "  return `${a}。`\n",
+            "}\n",
+            "\n",
+            "本文，です．\n",
+            "\n",
+            "import x from \"、\" // 注、\n",
+            "\n",
+            "後半，\n",
+        );
+        assert_eq!(mdx(input), expected);
+    }
+
+    #[test]
+    fn markdown_treats_import_lines_as_prose() {
+        assert_eq!(md("import は、です。\n"), "import は，です．\n");
+    }
+
+    #[test]
+    fn esm_signals() {
+        use super::esm_signal;
+        use markdown::MdxSignal;
+
+        let kind = |source: &str| match esm_signal(source, || false) {
+            MdxSignal::Ok => "ok",
+            MdxSignal::Eof(..) => "eof",
+            MdxSignal::Error(..) => "error",
+        };
+
+        for source in [
+            "import a from 'b'",
+            "export const a = { b: [1, (2)] }",
+            "export const s = `x${ {a: 1}.a }y`",
+            "export const s = '}' // {\n",
+            "export const s = /* { */ 1",
+            "export const a = <div>it's</div>",
+            "export const re = /'/",
+            "export const re = /`/g",
+            "export const re = /[{(]/",
+            "export const re = /\\//",
+            "export const a = (4) / 2 / (1)",
+            "export const a = b / 2, c = '/'",
+            "export function f(x) {\n  return /{/.test(x)\n}",
+            "export const G = ({s}) => <div>{s.map((x) => <img src={x} />)}</div>",
+            "export const L = () => <li>https://x.com</li>",
+            "export const A = () => <p>(注</p>",
+        ] {
+            assert_eq!(kind(source), "ok", "{source}");
+        }
+
+        // Incomplete code: more lines are needed.
+        for source in [
+            "export function f() {\n",
+            "export const s = `abc",
+            "export const s = /* abc",
+            "export const f = (a) => a.match(/[}]/) && {\n",
+            // Text in JSX, reported as an unexpected token up to the end.
+            "export const A = <div>text\n",
+            "export const N = () => (\n  <aside>\n    古い情報。\n",
+        ] {
+            assert_eq!(kind(source), "eof", "{source}");
+        }
+
+        // Invalid code before the end.
+        assert_eq!(kind("export const = 1\nexport const a = 2"), "error");
+        // The missing semicolon is reported right after `1`.
+        assert_eq!(kind("export const a = 1 2"), "error");
+
+        // Statements other than import and export declarations.
+        for source in [
+            "import a from 'a'\n<A>中、</A>",
+            "export const a = 1\nconsole.log(a)",
+            "export const a = 1\nconst b = 2",
+            "import a from 'a';\n;",
+        ] {
+            assert_eq!(kind(source), "error", "{source}");
+        }
+        // Comments are not statements.
+        assert_eq!(kind("import a from 'a' // 注\n/* 注 */"), "ok");
+    }
+
+    #[test]
+    fn mdx_jsx_after_import_is_reported() {
+        assert!(format("mdx", "import a from 'a'\n<A>中、</A>\n", &[]).is_err());
+        // With a blank line, the JSX is content.
+        assert_eq!(
+            mdx("import a from 'a'\n\n<A>中、</A>\n"),
+            "import a from 'a'\n\n<A>中，</A>\n"
+        );
+    }
+
+    #[test]
+    fn mdx_expressions_with_braces_in_strings_and_comments() {
+        // A `}` or `{` in a string or a comment does not end the expression.
+        let input = concat!(
+            "本文{'}、'}です。\n\n",
+            "本文{/* } 、 */}です。\n\n",
+            "{'{'}\n\n",
+            "<A b={\"}、\"} c={`{、`} {...{d: '}、'}} {...{e: {f: [1]}}} />本文、\n\n",
+            "{/* 注、 */}\n\n",
+            "{`、${ {a: '}'}.a }`}後、\n\n",
+            "本文{/[}、]/.test(x)}と{a / 2}です。\n\n",
+            "本文{{ 'a}、': 1, \"b}\": 2 }['a}、']}です。\n",
+        );
+        let expected = concat!(
+            "本文{'}、'}です．\n\n",
+            "本文{/* } 、 */}です．\n\n",
+            "{'{'}\n\n",
+            "<A b={\"}、\"} c={`{、`} {...{d: '}、'}} {...{e: {f: [1]}}} />本文，\n\n",
+            "{/* 注、 */}\n\n",
+            "{`、${ {a: '}'}.a }`}後，\n\n",
+            "本文{/[}、]/.test(x)}と{a / 2}です．\n\n",
+            "本文{{ 'a}、': 1, \"b}\": 2 }['a}、']}です．\n",
+        );
+        assert_eq!(mdx(input), expected);
+    }
+
+    #[test]
+    fn mdx_invalid_expressions_are_reported() {
+        assert!(format("mdx", "本文{1 2}、\n", &[]).is_err());
+        assert!(format("mdx", "本文{'、\n", &[]).is_err());
+    }
+
+    #[test]
+    fn expression_signals() {
+        use super::expression_signal;
+        use markdown::{MdxExpressionKind, MdxSignal};
+
+        let kind = |source: &str, kind: MdxExpressionKind| match expression_signal(source, &kind) {
+            MdxSignal::Ok => "ok",
+            MdxSignal::Eof(..) => "eof",
+            MdxSignal::Error(..) => "error",
+        };
+        let expression = MdxExpressionKind::Expression;
+        let value = MdxExpressionKind::AttributeValueExpression;
+        let spread = MdxExpressionKind::AttributeExpression;
+
+        for (source, k) in [
+            ("a", &expression),
+            ("", &expression),
+            ("  ", &expression),
+            ("/* c */", &expression),
+            ("// c\n", &expression),
+            ("'}'", &expression),
+            ("a, b", &expression),
+            ("<b>{x}</b>", &expression),
+            ("1 + 2", &value),
+            ("...props", &spread),
+            (" ...props ", &spread),
+        ] {
+            assert_eq!(kind(source, k.clone()), "ok", "{source}");
+        }
+        for (source, k) in [
+            ("'", &expression),
+            ("/* }", &expression),
+            ("`${a", &expression),
+            ("{a: 1", &expression),
+            ("<b>{x", &expression),
+            ("a +", &expression),
+            ("\"", &value),
+            ("...{a: '", &spread),
+            // The added `}` closes the object, and `)` is unexpected.
+            ("...{a: 1", &spread),
+            ("...[{", &spread),
+            ("`", &expression),
+            ("/[", &expression),
+            ("<b c=\"", &expression),
+        ] {
+            assert_eq!(kind(source, k.clone()), "eof", "{source}");
+        }
+        // Invalid code, also when the error reaches the end.
+        for (source, offset) in [("1 2 3", 2), ("1 2", 2), ("x as any", 0)] {
+            match expression_signal(source, &expression) {
+                MdxSignal::Error(_, at, ..) => assert_eq!(at, offset, "{source}"),
+                _ => panic!("expected an error: {source}"),
+            }
+        }
+        assert_eq!(kind("a b c", spread.clone()), "error");
+        assert_eq!(kind("a b", spread.clone()), "error");
+        // An error at the added `}` is at the `}` of the document.
+        for (source, offset) in [("...", 3), ("... ", 4), ("...a +", 6)] {
+            match expression_signal(source, &spread) {
+                MdxSignal::Error(_, at, ..) => assert_eq!(at, offset, "{source}"),
+                _ => panic!("expected an error: {source}"),
+            }
+        }
+    }
+
+    #[test]
+    fn mdx_expression_errors_point_at_the_expression() {
+        let error = format("mdx", "{x as any}\n\n本文、\n\n段落。\n", &[]).unwrap_err();
+        assert!(error.contains(" 1:2: "), "{error}");
+        let error = format("mdx", "a\n\nb {1 2}、\n\nc\n", &[]).unwrap_err();
+        assert!(error.contains(" 3:6: "), "{error}");
+        let error = format("mdx", "<A {...} />本文、\n\n次。\n", &[]).unwrap_err();
+        assert!(error.contains(" 1:8: "), "{error}");
+        // A closed string at the end of the code is where the error is.
+        // Columns count bytes.
+        for input in [
+            "本文{a 'b'}です、\n\n段落、\n\n段落、\n",
+            "本文{a \"b\"}です、\n\n段落、\n\n段落、\n",
+            "本文{a 'b\\'c'}です、\n\n段落、\n\n段落、\n",
+        ] {
+            let error = format("mdx", input, &[]).unwrap_err();
+            assert!(error.contains(" 1:10: "), "{error}");
+        }
+    }
+
+    #[test]
+    fn mdx_spread_attributes_hold_a_single_spread() {
+        use super::expression_signal;
+        use markdown::{MdxExpressionKind, MdxSignal};
+        let spread = MdxExpressionKind::AttributeExpression;
+        for source in ["...c,", "/* x */ ...c /* y */", "...a // c\n", "...{a: 1}"] {
+            assert!(
+                matches!(expression_signal(source, &spread), MdxSignal::Ok),
+                "{source}"
+            );
+        }
+        for (source, offset) in [
+            // At the second property.
+            ("...c, d", 6),
+            ("...c, ...d", 6),
+            // At the property that is not a spread.
+            ("a", 0),
+            (" a, ...c", 1),
+            // Empty.
+            ("", 0),
+            ("/* x */", 0),
+        ] {
+            match expression_signal(source, &spread) {
+                MdxSignal::Error(_, at, ..) => assert_eq!(at, offset, "{source}"),
+                _ => panic!("expected an error: {source}"),
+            }
+        }
+        // The `}` may be in a line comment, as in `{...a // c}\n}`, or close
+        // the inner object, as in `{...{a: 1 // c}\n}}`.
+        for source in ["...a // c", "...a // ", "...{a: 1 // c"] {
+            assert!(
+                matches!(expression_signal(source, &spread), MdxSignal::Eof(..)),
+                "{source}"
+            );
+        }
+        // A spread is only allowed as an attribute.
+        for kind in [
+            MdxExpressionKind::Expression,
+            MdxExpressionKind::AttributeValueExpression,
+        ] {
+            assert!(
+                matches!(expression_signal("...c", &kind), MdxSignal::Error(..)),
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mdx_rejects_what_mdx_js_rejects_in_spreads() {
+        // The positions are those of mdx-js 3.1.1.
+        for (input, at) in [
+            ("本文<A\n  {...a // c} />です、\n", " 2:4: "),
+            ("<A {...c, d} />本文、\n", " 1:11: "),
+            ("<A {a} />本文、\n", " 1:5: "),
+            ("<A {} />本文、\n", " 1:5: "),
+            ("<A b={...c} />本文、\n", " 1:7: "),
+            ("{...a}\n\n本文、\n", " 1:2: "),
+            // markdown-rs and mdx-js check whether the later line starts a
+            // flow expression, and pass the spread as a plain expression.
+            ("本文、<A\n  {...c}\n/>です。\n", " 2:4: "),
+            ("本文、<A b={x}\n  {...c} />です。\n", " 2:4: "),
+            ("- 本文、<A\n  {...c} />です。\n", " 2:4: "),
+            ("<B>\n  本文、<A\n    {...c} />です。\n</B>\n", " 3:6: "),
+        ] {
+            let error = format("mdx", input, &[]).unwrap_err();
+            assert!(error.contains(at), "{input}: {error}");
+        }
+        // markdown-rs counts columns in bytes, and mdx-js in characters (1:4).
+        let error = format("mdx", "本文{...a}です、\n", &[]).unwrap_err();
+        assert!(error.contains(" 1:8: "), "{error}");
+    }
+
+    #[test]
+    fn mdx_accepts_what_mdx_js_accepts_in_spreads() {
+        for input in [
+            "<A {...c,} />本文、\n",
+            "<A {/* x */ ...c /* y */} />本文、\n",
+            "<A {...a // c\n} />本文、\n",
+            "<A {...{a: 1 // c}\n}} />本文、\n",
+            // The first `}` is in the line comment.
+            "<A {...a // c}\n} />本文、\n",
+            "<A {...a // }\n} />本文、\n",
+            "本文、<A {...c}\n/>です。\n",
+            // A tag in flow reads its later lines itself.
+            "<A\n  b={1}\n  {...c}\n/>\n\n本文、\n",
+        ] {
+            let expected = input.replace('、', "，").replace('。', "．");
+            assert_eq!(mdx(input), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn mdx_line_comments_hiding_the_closing_brace() {
+        use super::expression_signal;
+        use markdown::{MdxExpressionKind, MdxSignal};
+        let expression = MdxExpressionKind::Expression;
+        let value = MdxExpressionKind::AttributeValueExpression;
+        // The `}` is in the comment, so markdown-rs reads on to the next `}`.
+        for (source, kind) in [
+            ("a // c", &expression),
+            ("a // ", &expression),
+            ("// c", &expression),
+            ("a // c", &value),
+            ("// c", &value),
+        ] {
+            assert!(
+                matches!(expression_signal(source, kind), MdxSignal::Eof(..)),
+                "{source}"
+            );
+        }
+        for source in [
+            "a // c\n",
+            "// c\n",
+            "'//'",
+            "`//`",
+            "a /* // */",
+            "/\\/\\//.test(x)",
+            "<a href=\"http://x\">t</a>",
+            "1 / 2 / 3",
+        ] {
+            assert!(
+                matches!(expression_signal(source, &expression), MdxSignal::Ok),
+                "{source}"
+            );
+        }
+
+        // Accepted by mdx-js 3.1.1: the expression ends at the next `}`.
+        for input in [
+            "{a // }\n}\n\n本文、\n",
+            "本文、{a // c}\n}です。\n",
+            "<A b={a // c}\n} />本文、\n",
+            "本文、{// c\n}です。\n",
+        ] {
+            let expected = input.replace('、', "，").replace('。', "．");
+            assert_eq!(mdx(input), expected, "{input}");
+        }
+        // Rejected by mdx-js 3.1.1. The string `'、'` is code, not prose.
+        for input in [
+            "{a // }\n'、'}\n\n本文、\n",
+            "本文{a // }\n'、'}です、\n",
+            "{a // c}\n\n本文、\n",
+            "<A b={a // c} />本文、\n",
+            "{// c}\n\n本文、\n",
+            "<A {...a // c} />本文、\n",
+        ] {
+            assert!(format("mdx", input, &[]).is_err(), "{input}");
+        }
+        // Without a later `}`, at the end of the document.
+        let error = format("mdx", "<A {...a // c} />本文、\n\n次。\n", &[]).unwrap_err();
+        assert!(error.contains(" 4:1: "), "{error}");
+        assert!(error.contains("hides the closing brace"), "{error}");
+    }
+
+    #[test]
+    fn mdx_empty_attribute_values_are_errors() {
+        // At the start of the code, as in mdx-js 3.1.1.
+        for input in [
+            "<A b={} />本文、\n",
+            "<A b={ } />本文、\n",
+            "<A b={/* c */} />本文、\n",
+            "<A b={// c\n} />本文、\n",
+        ] {
+            let error = format("mdx", input, &[]).unwrap_err();
+            assert!(error.contains(" 1:7: "), "{input}: {error}");
+            assert!(error.contains("Unexpected empty expression"), "{error}");
+        }
+        // Empty expressions outside tags are allowed.
+        assert_eq!(mdx("{}\n\n本文、\n"), "{}\n\n本文，\n");
+        assert_eq!(mdx("本文{ }です、\n"), "本文{ }です，\n");
+    }
+
+    #[test]
+    fn mdx_esm_with_regex_and_jsx_text() {
+        let input = "export const re = /'/\n\nexport const a = <div>it's</div>\n\n本文、です。\n";
+        let expected =
+            "export const re = /'/\n\nexport const a = <div>it's</div>\n\n本文，です．\n";
+        assert_eq!(mdx(input), expected);
+    }
+
+    #[test]
+    fn mdx_esm_with_jsx_closing_tags() {
+        let esm = concat!(
+            "export const List = ({items}) => (\n",
+            "  <ul>{items.map((item) => <li key={item}>{item}</li>)}</ul>\n",
+            ")\n",
+            "\n",
+            "export const Nums = () => <div>{[1, 2].map(n => <span>{n}</span>)}</div>\n",
+            "\n",
+        );
+        let input = format!("{esm}本文、です。\n");
+        let expected = format!("{esm}本文，です．\n");
+        assert_eq!(mdx(&input), expected);
+    }
+
+    #[test]
+    fn mdx_esm_with_blank_lines_in_jsx_text() {
+        let esm = concat!(
+            "export const Notice = () => (\n",
+            "  <aside>\n",
+            "    この記事は古い情報を含みます。\n",
+            "\n",
+            "    最新版を参照してください。\n",
+            "  </aside>\n",
+            ")\n",
+            "\n",
+            "export const A = <div>text\n\n</div>\n",
+            "\n",
+        );
+        let input = format!("{esm}本文、\n");
+        let expected = format!("{esm}本文，\n");
+        assert_eq!(mdx(&input), expected);
+    }
+
+    #[test]
+    fn mdx_esm_errors_point_at_the_statement() {
+        // The error reaches the end of the block, so the following lines are
+        // added to the code, and then the error is reported where it is.
+        let error = format("mdx", "a\n\nexport const a = x as any\n\nb\n\nc\n", &[]).unwrap_err();
+        assert!(error.contains(" 3:18: Type assertion"), "{error}");
+    }
+
+    #[test]
+    fn mdx_esm_errors_at_the_end_of_the_document_point_at_the_error() {
+        // No lines are left to add, so the error is reported where it is,
+        // not at the end of the document (3:1). Columns count bytes.
+        for input in [
+            "export const a = 1\n本文、\n",
+            "export const a = 1\r\n本文、\r\n\r\n",
+            "a\n\nexport const a = 1\n本文、",
+        ] {
+            let error = format("mdx", input, &[]).unwrap_err();
+            assert!(error.contains(":7: Invalid Character `、`"), "{error}");
+        }
+        // An unfinished statement is reported at the brace left open.
+        let error = format("mdx", "a\n\nexport function f() {\n\n  1\n", &[]).unwrap_err();
+        assert!(error.contains(" 3:21: Expected `}`"), "{error}");
+        // A block that only looks like the end of the document goes on.
+        let input = "export const a = [\n\n  '、',\n]\n\n> export const a = [\n";
+        assert!(format("mdx", input, &[]).is_ok());
+        // So does a block with the same text as the end of the document.
+        for input in [
+            "export const a = `\n\nexport const a = `\n",
+            "export const a = `\r\n\r\nexport const a = `\r\n",
+        ] {
+            assert!(format("mdx", input, &[]).is_ok(), "{input:?}");
+        }
+        // Code still unfinished at the end of the document is an error.
+        assert!(format("mdx", "export const a = (\n\nexport const a = (\n", &[]).is_err());
+    }
+
+    #[test]
+    fn mdx_esm_with_jsx_text_and_self_closing_tags() {
+        // Cases reported in review: `/>`, a URL and an unmatched `(` in JSX
+        // text, and a regular expression right after `return`.
+        let esm = concat!(
+            "export const G = ({s}) => (\n",
+            "  <div>{s.map((x) => <img src={x} />)}</div>\n",
+            ")\n",
+            "\n",
+            "export const L = ({ls}) => <ul>{ls.map((l) => <li key={l}>https://x.com</li>)}</ul>\n",
+            "\n",
+            "export const A = () => <p>(注、</p>\n",
+            "\n",
+            "export function f(x) {\n  return /{/.test(x)\n}\n",
+            "\n",
+        );
+        let input = format!("{esm}本文、です。\n");
+        let expected = format!("{esm}本文，です．\n");
+        assert_eq!(mdx(&input), expected);
+    }
+
+    #[test]
+    fn link_text_equal_to_url_is_converted() {
+        assert_eq!(md("[a、b](a、b)\n"), "[a，b](a、b)\n");
+    }
+
+    #[test]
+    fn mdx_does_not_treat_indentation_as_code() {
+        assert_eq!(
+            mdx("本文、\n\n    字下げ、です。\n"),
+            "本文，\n\n    字下げ，です．\n"
+        );
+    }
+
+    #[test]
+    fn parser_panics_are_reported() {
+        // Unfinished documents on which markdown-rs 1.0.0 panics.
+        for text in [
+            "- 項目\n  ```\n  x\n1. 番号、\n",
+            "- ```\n1. 番号\n",
+            "- $$\n1. 番号\n",
+            "---\n\n>",
+        ] {
+            for language in ["markdown", "mdx"] {
+                let error = format(language, text, &[]).unwrap_err();
+                assert!(error.contains("the parser panicked"), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn deep_nesting_does_not_overflow_the_stack() {
+        // A small stack like that of the thread that handles requests (1 MiB
+        // for the main thread on Windows). A stack overflow would abort the
+        // whole test process instead of failing this test.
+        let small_stack = std::thread::Builder::new().stack_size(1 << 20);
+        small_stack
+            .spawn(|| {
+                let depth = 10_000;
+                let quote = ">".repeat(depth);
+                assert_eq!(
+                    md(&format!("{quote} 引用、\n")),
+                    format!("{quote} 引用，\n")
+                );
+                let open = "<A>".repeat(depth);
+                let close = "</A>".repeat(depth);
+                assert_eq!(
+                    mdx(&format!("{open}本文、{close}\n")),
+                    format!("{open}本文，{close}\n")
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn parser_thread_falls_back_to_a_smaller_stack() {
+        // No system can start a thread with a 1 PiB stack, larger than the
+        // address space.
+        let too_large = 1 << 50;
+        assert_eq!(run_on_parser_thread(&[too_large, 1 << 20], || Ok(1)), Ok(1));
+        let error = run_on_parser_thread(&[too_large], || Ok(1)).unwrap_err();
+        assert!(
+            error.contains("could not start the parser thread"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn mdx_parse_error_is_reported() {
+        assert!(format("mdx", "<Callout>\n本文、\n", &[]).is_err());
+    }
+
+    #[test]
+    fn frontmatter_values_are_converted() {
+        let input = "---\ntitle: 研究、概要。\ntags: [機械学習、統計]\n---\n\n本文、です。\n";
+        let expected = "---\ntitle: 研究，概要．\ntags: [機械学習，統計]\n---\n\n本文，です．\n";
+        assert_eq!(md(input), expected);
+        assert_eq!(mdx(input), expected);
+    }
+
+    #[test]
+    fn frontmatter_comments_after_anchors_are_untouched() {
+        let input = "---\na: &x # 注、\n  値、\nb: !!str # 注、\n  値、\n---\n\n本文、\n";
+        let expected = "---\na: &x # 注、\n  値，\nb: !!str # 注、\n  値，\n---\n\n本文，\n";
+        assert_eq!(md(input), expected);
+        assert_eq!(mdx(input), expected);
+    }
+
+    #[test]
+    fn invalid_frontmatter_is_reported() {
+        use super::{Flavor, convertible_ranges};
+        use crate::format::{FormatOptions, apply};
+
+        let options = FormatOptions {
+            frontmatter_exclude_keys: &[],
+        };
+        for (input, expected, line) in [
+            // Indented with a tab.
+            (
+                "---\na:\n\t- x、\n---\n本文、\n",
+                "---\na:\n\t- x、\n---\n本文，\n",
+                3,
+            ),
+            (
+                "---\ntitle: 題、\ndesc: a: b、\n---\n本文、\n",
+                "---\ntitle: 題、\ndesc: a: b、\n---\n本文，\n",
+                3,
+            ),
+            (
+                "---\r\ntitle: 題、\r\ndesc: a: b、\r\n---\r\n本文、\r\n",
+                "---\r\ntitle: 題、\r\ndesc: a: b、\r\n---\r\n本文，\r\n",
+                3,
+            ),
+            (
+                "---\rtitle: 題、\rdesc: a: b、\r---\r本文、\r",
+                "---\rtitle: 題、\rdesc: a: b、\r---\r本文，\r",
+                3,
+            ),
+        ] {
+            for flavor in [Flavor::Markdown, Flavor::Mdx] {
+                let conversion = convertible_ranges(input, flavor, &options).unwrap();
+                assert_eq!(apply(input, &conversion.ranges), expected);
+                assert_eq!(conversion.warnings.len(), 1, "{input}");
+                let warning = &conversion.warnings[0];
+                assert!(
+                    warning.contains(&format!("invalid YAML at line {line}:")),
+                    "{warning}"
+                );
+            }
+        }
+
+        let input = "---\ntitle: 題、\n---\n本文、\n";
+        let conversion = convertible_ranges(input, Flavor::Markdown, &options).unwrap();
+        assert!(conversion.warnings.is_empty());
+    }
+
+    #[test]
+    fn frontmatter_excluded_keys() {
+        let input = "---\ntitle: 題、\nslug: 題、\n---\n本文、\n";
+        let output = format("mdx", input, &["slug"]).unwrap();
+        assert_eq!(output, "---\ntitle: 題，\nslug: 題、\n---\n本文，\n");
+    }
+
+    #[test]
+    fn byte_order_marks_are_skipped() {
+        // ESM on the first line is still ESM, as in mdx-js.
+        for input in [
+            "\u{feff}export const t = '題、'\n\n<A>本文、</A>\n",
+            "\u{feff}import a from 'b、'\n\n本文、\n",
+        ] {
+            assert_eq!(mdx(input), input.replace("本文、", "本文，"), "{input:?}");
+        }
+        // The ranges are shifted back past the mark.
+        let input = "\u{feff}---\ntitle: 題、\nslug: 題、\n---\n本文、`、`\n";
+        let expected = "\u{feff}---\ntitle: 題，\nslug: 題、\n---\n本文，`、`\n";
+        assert_eq!(format("markdown", input, &["slug"]).unwrap(), expected);
+        assert_eq!(format("mdx", input, &["slug"]).unwrap(), expected);
+    }
+
+    #[test]
+    fn crlf_line_endings() {
+        let input = "---\r\ntitle: 題、\r\n---\r\n\r\n本文、`、`です。\r\n";
+        let expected = "---\r\ntitle: 題，\r\n---\r\n\r\n本文，`、`です．\r\n";
+        assert_eq!(md(input), expected);
+        assert_eq!(mdx(input), expected);
+    }
+
+    #[test]
+    fn cr_line_endings() {
+        let input = "---\rtitle: 題、\rtags:\r  - 一、\r---\r\r本文、`、`です。\r";
+        let expected = "---\rtitle: 題，\rtags:\r  - 一，\r---\r\r本文，`、`です．\r";
+        assert_eq!(md(input), expected);
+        assert_eq!(mdx(input), expected);
+        // Mixed line endings.
+        let input = "---\r\na: x、\rb: y、\n---\n本文、\n";
+        let expected = "---\r\na: x，\rb: y，\n---\n本文，\n";
+        assert_eq!(md(input), expected);
+        // Block scalars and comments after anchors (reported in review).
+        let input = "---\rc: |\r  本、\rd: >-\r  本、\r  二。\ra: &x # 注、\r  値、\r---\r本文、\r";
+        let expected =
+            "---\rc: |\r  本，\rd: >-\r  本，\r  二．\ra: &x # 注、\r  値，\r---\r本文，\r";
+        assert_eq!(md(input), expected);
+        assert_eq!(mdx(input), expected);
+    }
+
+    #[test]
+    fn line_breaks() {
+        assert_eq!(super::line_breaks("a\r\nb\rc\nd"), 3);
+        assert_eq!(super::line_breaks(""), 0);
+    }
+
+    #[test]
+    fn toml_frontmatter_is_left_alone() {
+        let input = "+++\ntitle = \"題、\"\n+++\n\n本文、\n";
+        assert_eq!(md(input), "+++\ntitle = \"題、\"\n+++\n\n本文，\n");
+    }
+}
