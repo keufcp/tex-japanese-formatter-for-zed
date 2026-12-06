@@ -56,7 +56,7 @@ fn parse_options(flavor: Flavor, text: &str) -> ParseOptions {
         mdx_esm_parse: matches!(flavor, Flavor::Mdx).then(|| {
             // The callback outlives `text`, so it holds a copy.
             let document = text.trim_end().to_string();
-            Box::new(move |source: &str| esm_signal(source, ends(&document, source))) as Box<_>
+            Box::new(move |source: &str| esm_signal(source, || ends(&document, source))) as Box<_>
         }),
         // Without a parse function, an expression ends at the `}` that
         // balances the braces, even if it is inside a string or a comment.
@@ -68,11 +68,16 @@ fn parse_options(flavor: Flavor, text: &str) -> ParseOptions {
 
 /// Whether the lines of `source` end `document`, which is trimmed at the end.
 /// Only then can the ESM block not go on, as no lines are left to add.
+///
+/// markdown-rs passes the code without its position, so a block earlier in
+/// the document may have the same text as the end of it. ESM is only at the
+/// top level, so `source` is the last block only if it appears nowhere else.
+/// Otherwise the block is taken to go on, and an error in it is reported at
+/// the end of the document rather than where it is.
 fn ends(document: &str, source: &str) -> bool {
     let source = source.trim_end();
-    document
-        .strip_suffix(source)
-        .is_some_and(|before| before.is_empty() || before.ends_with(['\n', '\r']))
+    let end = document.len() - source.len().min(document.len());
+    document.find(source) == Some(end) && (end == 0 || document[..end].ends_with(['\n', '\r']))
 }
 
 /// Parses an MDX ESM block (`import` / `export`) with a JavaScript parser.
@@ -80,8 +85,9 @@ fn ends(document: &str, source: &str) -> bool {
 /// markdown-rs calls this at each blank line. If the code ends in the middle
 /// of a statement (e.g. a blank line inside an exported function), `Eof`
 /// asks it to feed more lines. `at_end` tells that the block ends the
-/// document, so that no lines are left to feed.
-fn esm_signal(source: &str, at_end: bool) -> MdxSignal {
+/// document, so that no lines are left to feed. It searches the document,
+/// so it is only called for code with an error.
+fn esm_signal(source: &str, at_end: impl FnOnce() -> bool) -> MdxSignal {
     let allocator = Allocator::default();
     let result = Parser::new(&allocator, source, SourceType::jsx()).parse();
     // Like mdx-js, only import and export declarations are allowed, so that
@@ -101,12 +107,15 @@ fn esm_signal(source: &str, at_end: bool) -> MdxSignal {
             Box::new("esm".to_string()),
         );
     }
+    let Some(error) = result.diagnostics.errors().next() else {
+        return MdxSignal::Ok;
+    };
     signal(
-        result.diagnostics.errors().next(),
+        Some(error),
         source,
         source.trim_end().len(),
         0,
-        Code::Esm { at_end },
+        Code::Esm { at_end: at_end() },
     )
 }
 
@@ -944,7 +953,7 @@ mod tests {
         use super::esm_signal;
         use markdown::MdxSignal;
 
-        let kind = |source: &str| match esm_signal(source, false) {
+        let kind = |source: &str| match esm_signal(source, || false) {
             MdxSignal::Ok => "ok",
             MdxSignal::Eof(..) => "eof",
             MdxSignal::Error(..) => "error",
@@ -1358,6 +1367,15 @@ mod tests {
         // A block that only looks like the end of the document goes on.
         let input = "export const a = [\n\n  '、',\n]\n\n> export const a = [\n";
         assert!(format("mdx", input, &[]).is_ok());
+        // So does a block with the same text as the end of the document.
+        for input in [
+            "export const a = `\n\nexport const a = `\n",
+            "export const a = `\r\n\r\nexport const a = `\r\n",
+        ] {
+            assert!(format("mdx", input, &[]).is_ok(), "{input:?}");
+        }
+        // Code still unfinished at the end of the document is an error.
+        assert!(format("mdx", "export const a = (\n\nexport const a = (\n", &[]).is_err());
     }
 
     #[test]
