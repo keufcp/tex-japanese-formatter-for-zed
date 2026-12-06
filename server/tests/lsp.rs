@@ -721,14 +721,14 @@ fn formats_markdown_document() {
     let text = concat!(
         "---\ntitle: 研究、概要。\n---\n\n",
         "# 見出し、です。\n\n",
-        "本文、`コード、`と[リンク、](https://example.com/、)です。\n\n",
+        "本文、`コード、`と[リンク、](https://a.example/、)です。\n\n",
         "<div>\n、\n</div>\n\n",
         "```\nコード、。\n```\n",
     );
     let expected = concat!(
         "---\ntitle: 研究，概要．\n---\n\n",
         "# 見出し，です．\n\n",
-        "本文，`コード、`と[リンク，](https://example.com/、)です．\n\n",
+        "本文，`コード、`と[リンク，](https://a.example/、)です．\n\n",
         "<div>\n、\n</div>\n\n",
         "```\nコード、。\n```\n",
     );

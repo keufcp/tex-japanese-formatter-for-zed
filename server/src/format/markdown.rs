@@ -463,9 +463,9 @@ fn analyze(text: &str, flavor: Flavor, options: &FormatOptions) -> Result<Conver
 }
 
 /// A GFM literal autolink runs up to whitespace, so it takes in what is
-/// written right after the URL: prose, as in `（https://example.com）を参照、`,
+/// written right after the URL: prose, as in `（https://a.example）を参照、`,
 /// but also code, math, links and MDX expressions, as in
-/// ``（https://example.com）は`、` ``. Its tail is taken as prose (see
+/// ``（https://a.example）は`、` ``. Its tail is taken as prose (see
 /// `literal_autolink_tail`), but such constructs in it are not prose to the
 /// writer, nor to a renderer without literal autolinks, such as mdx-js
 /// without remark-gfm.
@@ -570,12 +570,12 @@ fn is_autolink(node: &Node, text: &str) -> bool {
     byte_range(node).is_some_and(|range| !text[range].starts_with('['))
 }
 
-/// A GFM literal autolink, such as `https://example.com`, runs up to
+/// A GFM literal autolink, such as `https://a.example`, runs up to
 /// whitespace, so prose written right after the URL, as in
-/// `（https://example.com）を参照、`, is part of it. The link is taken to end
+/// `（https://a.example）を参照、`, is part of it. The link is taken to end
 /// before its first non-ASCII character, and the rest, its tail, is prose. A
 /// URL may hold non-ASCII characters, as in
-/// `https://ja.wikipedia.org/wiki/句読点`, but hardly ever `、` or `。`.
+/// `https://a.example/wiki/句読点`, but hardly ever `、` or `。`.
 ///
 /// Returns the tail, empty if there is none, and whether the link may take
 /// in constructs other than prose, which `prose_without_literal_autolinks`
@@ -904,9 +904,9 @@ mod tests {
 
     #[test]
     fn links_convert_text_but_not_urls() {
-        let input = "[リンク、です](https://例え.jp/a、b \"題、\")と<https://example.com/、>と https://example.com/、x。\n";
+        let input = "[リンク、です](https://例え.jp/a、b \"題、\")と<https://a.example/、>と https://a.example/、x。\n";
         // A GFM literal autolink runs up to whitespace, but `、x。` is prose.
-        let expected = "[リンク，です](https://例え.jp/a、b \"題、\")と<https://example.com/、>と https://example.com/，x．\n";
+        let expected = "[リンク，です](https://例え.jp/a、b \"題、\")と<https://a.example/、>と https://a.example/，x．\n";
         assert_eq!(md(input), expected);
     }
 
@@ -914,22 +914,22 @@ mod tests {
     fn prose_right_after_literal_autolinks_is_converted() {
         for (input, expected) in [
             (
-                "詳細は公式サイト（https://example.com）を参照、次に進む。\n",
-                "詳細は公式サイト（https://example.com）を参照，次に進む．\n",
+                "詳細は公式サイト（https://a.example）を参照、次に進む。\n",
+                "詳細は公式サイト（https://a.example）を参照，次に進む．\n",
             ),
             (
-                "詳細は https://example.com/、を参照。\n",
-                "詳細は https://example.com/，を参照．\n",
+                "詳細は https://a.example/、を参照。\n",
+                "詳細は https://a.example/，を参照．\n",
             ),
-            ("www.example.com、です。\n", "www.example.com，です．\n"),
+            ("www.a.example、です。\n", "www.a.example，です．\n"),
             (
-                "https://ja.wikipedia.org/wiki/句読点、を参照。\n",
-                "https://ja.wikipedia.org/wiki/句読点，を参照．\n",
+                "https://a.example/wiki/句読点、を参照。\n",
+                "https://a.example/wiki/句読点，を参照．\n",
             ),
             // The ASCII part of the link is left as it is.
             (
-                "https://example.com/a?q=1,2.、です。\n",
-                "https://example.com/a?q=1,2.，です．\n",
+                "https://a.example/a?q=1,2.、です。\n",
+                "https://a.example/a?q=1,2.，です．\n",
             ),
         ] {
             assert_eq!(md(input), expected, "{input}");
@@ -942,31 +942,31 @@ mod tests {
         // A literal autolink takes them in up to whitespace, but they are not
         // prose without literal autolinks.
         for input in [
-            "公式（https://example.com）は`、`です。\n",
-            "公式（https://example.com）は$a、b$です。\n",
-            "公式（https://example.com）は![図、](a.png)です。\n",
-            "公式（https://example.com）は[参照、]です。\n\n[参照、]: https://e.com\n",
-            "公式（https://example.com）は[^注、]です。\n\n[^注、]: 注釈\n",
+            "公式（https://a.example）は`、`です。\n",
+            "公式（https://a.example）は$a、b$です。\n",
+            "公式（https://a.example）は![図、](a.png)です。\n",
+            "公式（https://a.example）は[参照、]です。\n\n[参照、]: https://b.example\n",
+            "公式（https://a.example）は[^注、]です。\n\n[^注、]: 注釈\n",
             // Also when the link is all ASCII and ends inside the construct.
-            "https://example.com/`a 、`です。\n",
-            "[参照、 https://example.com/]です。\n\n[参照、 https://example.com/]: https://e.com\n",
+            "https://a.example/`a 、`です。\n",
+            "[参照、 https://a.example/]です。\n\n[参照、 https://a.example/]: https://b.example\n",
         ] {
             let expected = input.replacen("です。", "です．", 1);
             assert_eq!(md(input), expected, "{input}");
         }
         // The text of a link is converted, but not its URL.
-        let input = "公式（https://example.com）は[リンク、](https://e.com/、)です。\n";
-        let expected = "公式（https://example.com）は[リンク，](https://e.com/、)です．\n";
+        let input = "公式（https://a.example）は[リンク、](https://b.example/、)です。\n";
+        let expected = "公式（https://a.example）は[リンク，](https://b.example/、)です．\n";
         assert_eq!(md(input), expected);
         assert_eq!(
-            mdx("公式（https://example.com）は{'、'}です。\n"),
-            "公式（https://example.com）は{'、'}です．\n"
+            mdx("公式（https://a.example）は{'、'}です。\n"),
+            "公式（https://a.example）は{'、'}です．\n"
         );
         // Without literal autolinks, `{` starts an expression that does not
         // end, so the tail of the link is left as it is. Others are converted.
         assert_eq!(
-            mdx("公式（https://example.com/{a、）です。\n\n本文、https://example.com/、です。\n"),
-            "公式（https://example.com/{a、）です。\n\n本文，https://example.com/，です．\n"
+            mdx("公式（https://a.example/{a、）です。\n\n本文、https://a.example/、です。\n"),
+            "公式（https://a.example/{a、）です。\n\n本文，https://a.example/，です．\n"
         );
     }
 
@@ -981,18 +981,18 @@ mod tests {
 
     #[test]
     fn keeps_image_alt_and_definitions() {
-        let input = "![図、1](a.png)\n\n[参照、]: https://example.com/、\n\n本文、[参照、]です。\n";
+        let input = "![図、1](a.png)\n\n[参照、]: https://a.example/、\n\n本文、[参照、]です。\n";
         let expected =
-            "![図、1](a.png)\n\n[参照、]: https://example.com/、\n\n本文，[参照、]です．\n";
+            "![図、1](a.png)\n\n[参照、]: https://a.example/、\n\n本文，[参照、]です．\n";
         assert_eq!(md(input), expected);
     }
 
     #[test]
     fn reference_labels_are_untouched() {
         // Shortcut and collapsed references use their text as the label.
-        let input = "[参照、]と[参照、][]と[文字、][参照、]。\n\n[参照、]: https://e.com\n";
+        let input = "[参照、]と[参照、][]と[文字、][参照、]。\n\n[参照、]: https://b.example\n";
         // Only the text of a full reference is converted.
-        let expected = "[参照、]と[参照、][]と[文字，][参照、]．\n\n[参照、]: https://e.com\n";
+        let expected = "[参照、]と[参照、][]と[文字，][参照、]．\n\n[参照、]: https://b.example\n";
         assert_eq!(md(input), expected);
         assert_eq!(mdx(input), expected);
     }
@@ -1265,7 +1265,7 @@ mod tests {
             "export const a = b / 2, c = '/'",
             "export function f(x) {\n  return /{/.test(x)\n}",
             "export const G = ({s}) => <div>{s.map((x) => <img src={x} />)}</div>",
-            "export const L = () => <li>https://x.com</li>",
+            "export const L = () => <li>https://a.example</li>",
             "export const A = () => <p>(注</p>",
         ] {
             assert_eq!(kind(source), "ok", "{source}");
@@ -1546,7 +1546,7 @@ mod tests {
             "`//`",
             "a /* // */",
             "/\\/\\//.test(x)",
-            "<a href=\"http://x\">t</a>",
+            "<a href=\"http://a.example\">t</a>",
             "1 / 2 / 3",
         ] {
             assert!(
@@ -1688,7 +1688,7 @@ mod tests {
             "  <div>{s.map((x) => <img src={x} />)}</div>\n",
             ")\n",
             "\n",
-            "export const L = ({ls}) => <ul>{ls.map((l) => <li key={l}>https://x.com</li>)}</ul>\n",
+            "export const L = ({ls}) => <ul>{ls.map((l) => <li key={l}>https://a.example</li>)}</ul>\n",
             "\n",
             "export const A = () => <p>(注、</p>\n",
             "\n",
