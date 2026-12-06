@@ -45,8 +45,6 @@ fn parse_options(flavor: Flavor, text: &str) -> ParseOptions {
         },
     };
 
-    // The callbacks outlive `text`, so they hold a copy.
-    let document = text.trim_end().to_string();
     ParseOptions {
         constructs: Constructs {
             frontmatter: true,
@@ -56,6 +54,8 @@ fn parse_options(flavor: Flavor, text: &str) -> ParseOptions {
         },
         // ESM is only recognised when a parse function is given.
         mdx_esm_parse: matches!(flavor, Flavor::Mdx).then(|| {
+            // The callback outlives `text`, so it holds a copy.
+            let document = text.trim_end().to_string();
             Box::new(move |source: &str| esm_signal(source, ends(&document, source))) as Box<_>
         }),
         // Without a parse function, an expression ends at the `}` that
