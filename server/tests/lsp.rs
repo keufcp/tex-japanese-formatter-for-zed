@@ -3,7 +3,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -539,13 +539,14 @@ fn cancelled_formatting_counts_until_its_parse_ends() {
     // A document that takes a few seconds to parse.
     let text = format!("{} 引用、\n", ">".repeat(20_000));
     client.open("file:///slow.md", "markdown", &text);
+    let parse = parse_time(&mut client, "file:///slow.md");
 
     let cancelled = client.send_request(
         "textDocument/formatting",
         formatting_params("file:///slow.md"),
     );
     // Let the parse start before cancelling the request.
-    std::thread::sleep(Duration::from_secs(1));
+    std::thread::sleep(parse / 4);
     client.notify("$/cancelRequest", json!({ "id": cancelled }));
     let later = client.send_request(
         "textDocument/formatting",
@@ -560,15 +561,25 @@ fn cancelled_formatting_counts_until_its_parse_ends() {
     assert_eq!(response(later)["error"]["code"], json!(-32803));
 }
 
+/// Formats the document once and returns how long it took. A test that acts
+/// while the document is parsed waits for a fraction of this, rather than a
+/// fixed time that a fast machine may parse the document in.
+fn parse_time(client: &mut Client, uri: &str) -> Duration {
+    let start = Instant::now();
+    client.format(uri);
+    start.elapsed()
+}
+
 /// Sends `change` to the server while it parses a formatting request, and
 /// returns the response to the request.
 fn format_while(client: &mut Client, change: impl FnOnce(&mut Client)) -> Value {
+    let parse = parse_time(client, "file:///slow.md");
     let id = client.send_request(
         "textDocument/formatting",
         formatting_params("file:///slow.md"),
     );
     // Let the parse start before the change.
-    std::thread::sleep(Duration::from_secs(1));
+    std::thread::sleep(parse / 4);
     change(client);
     let response = client.next_reply();
     assert_eq!(response["id"], json!(id));
