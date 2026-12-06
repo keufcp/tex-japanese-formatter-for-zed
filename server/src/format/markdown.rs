@@ -370,7 +370,22 @@ pub fn convertible_ranges(
     flavor: Flavor,
     options: &FormatOptions,
 ) -> Result<Conversion, String> {
-    run_on_parser_thread(&PARSER_STACK_SIZES, || analyze(text, flavor, options))
+    // mdx-js drops a byte order mark at the start, but markdown-rs keeps it
+    // and then does not take an `import` or `export` on the first line as
+    // ESM. The document is parsed without it.
+    let bom = if text.starts_with('\u{feff}') {
+        '\u{feff}'.len_utf8()
+    } else {
+        0
+    };
+    let mut conversion = run_on_parser_thread(&PARSER_STACK_SIZES, || {
+        analyze(&text[bom..], flavor, options)
+    })?;
+    for range in &mut conversion.ranges {
+        range.start += bom;
+        range.end += bom;
+    }
+    Ok(conversion)
 }
 
 /// Runs `parse` on a thread with the first of `stack_sizes` that it can start
@@ -1736,6 +1751,22 @@ mod tests {
         let input = "---\ntitle: 題、\nslug: 題、\n---\n本文、\n";
         let output = format("mdx", input, &["slug"]).unwrap();
         assert_eq!(output, "---\ntitle: 題，\nslug: 題、\n---\n本文，\n");
+    }
+
+    #[test]
+    fn byte_order_marks_are_skipped() {
+        // ESM on the first line is still ESM, as in mdx-js.
+        for input in [
+            "\u{feff}export const t = '題、'\n\n<A>本文、</A>\n",
+            "\u{feff}import a from 'b、'\n\n本文、\n",
+        ] {
+            assert_eq!(mdx(input), input.replace("本文、", "本文，"), "{input:?}");
+        }
+        // The ranges are shifted back past the mark.
+        let input = "\u{feff}---\ntitle: 題、\nslug: 題、\n---\n本文、`、`\n";
+        let expected = "\u{feff}---\ntitle: 題，\nslug: 題、\n---\n本文，`、`\n";
+        assert_eq!(format("markdown", input, &["slug"]).unwrap(), expected);
+        assert_eq!(format("mdx", input, &["slug"]).unwrap(), expected);
     }
 
     #[test]
