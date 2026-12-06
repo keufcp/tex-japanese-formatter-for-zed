@@ -221,6 +221,12 @@ fn hidden_closing_brace() -> MdxSignal {
 
 /// Whether the code has only whitespace and comments, as in `{/* note */}`.
 fn is_empty_code(value: &str) -> bool {
+    // Comments start with `/`. Other code is not parsed here, as markdown-rs
+    // passes the code again at each `}` of a long expression.
+    let code = value.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    if !code.is_empty() && !code.starts_with('/') {
+        return false;
+    }
     let allocator = Allocator::default();
     let result = Parser::new(&allocator, value, SourceType::jsx()).parse();
     result.diagnostics.is_empty()
