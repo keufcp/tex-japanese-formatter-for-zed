@@ -396,14 +396,18 @@ fn is_code_element(name: &str) -> bool {
 }
 
 /// For an inline HTML tag such as `<code class="x">` or `</code>`, returns
-/// the lowercase tag name and whether it is a closing tag. Self-closing tags,
-/// comments and other HTML, including whole HTML blocks such as
-/// `<pre>x</pre>`, return `None`.
+/// the lowercase tag name and whether it is a closing tag. Comments and other
+/// HTML, including whole HTML blocks such as `<pre>x</pre>`, return `None`.
+///
+/// Browsers ignore the `/` at the end of a tag, so `<code/>` opens a `code`
+/// element as `<code>` does. Only void elements such as `<br/>` have no
+/// content, and none of them is a code element.
 fn html_tag(html: &str) -> Option<(String, bool)> {
     let inner = html.strip_prefix('<')?.strip_suffix('>')?;
-    if inner.ends_with('/') || has_unquoted_angle_bracket(inner) {
+    if has_unquoted_angle_bracket(inner) {
         return None;
     }
+    let inner = inner.strip_suffix('/').unwrap_or(inner);
     let (closing, inner) = match inner.strip_prefix('/') {
         Some(rest) => (true, rest),
         None => (false, inner),
@@ -709,7 +713,8 @@ mod tests {
         assert_eq!(html_tag("<code>"), Some(("code".into(), false)));
         assert_eq!(html_tag("</CODE>"), Some(("code".into(), true)));
         assert_eq!(html_tag("<code class=\"x\">"), Some(("code".into(), false)));
-        assert_eq!(html_tag("<br/>"), None);
+        assert_eq!(html_tag("<br/>"), Some(("br".into(), false)));
+        assert_eq!(html_tag("<code/>"), Some(("code".into(), false)));
         assert_eq!(html_tag("<!-- c -->"), None);
         assert_eq!(html_tag("<code-note>"), Some(("code-note".into(), false)));
         assert_eq!(
@@ -782,6 +787,21 @@ mod tests {
             md("前<code>a、<kbd>b、</code>c、</kbd>後、\n"),
             "前<code>a、<kbd>b、</code>c，</kbd>後，\n"
         );
+    }
+
+    #[test]
+    fn self_closing_code_tags_open_code_elements() {
+        // Browsers show `a、` inside the `code` element.
+        assert_eq!(
+            md("本文<code/>a、</code>後、\n"),
+            "本文<code/>a、</code>後，\n"
+        );
+        assert_eq!(
+            md("本文<code />a、</code>後、\n"),
+            "本文<code />a、</code>後，\n"
+        );
+        // Without a closing tag, the rest is converted as with `<code>`.
+        assert_eq!(md("本文<code/>a、\n"), "本文<code/>a，\n");
     }
 
     #[test]
