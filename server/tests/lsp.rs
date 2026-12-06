@@ -637,6 +637,31 @@ fn document_closed_while_formatting_is_not_formatted() {
 }
 
 #[test]
+fn document_reopened_while_formatting_is_not_formatted() {
+    let mut client = Client::start(json!({ "targetLanguages": ["markdown"] }));
+    // A document that takes a few seconds to parse.
+    let quote = ">".repeat(20_000);
+    let text = format!("{quote} 引用、\n");
+    client.open("file:///slow.md", "markdown", &text);
+
+    // Opened again with another text, but with the same version.
+    let reopened = format!("前置き\n{text}");
+    let response = format_while(&mut client, |client| {
+        client.notify(
+            "textDocument/didClose",
+            json!({ "textDocument": { "uri": "file:///slow.md" } }),
+        );
+        client.open("file:///slow.md", "markdown", &reopened);
+    });
+    assert_eq!(response["error"]["code"], json!(-32801), "{response}");
+
+    assert_eq!(
+        apply(&reopened, &client.format("file:///slow.md")),
+        format!("前置き\n{quote} 引用，\n")
+    );
+}
+
+#[test]
 fn server_exits_without_waiting_for_a_parse() {
     let mut client = Client::start(json!({ "targetLanguages": ["markdown"] }));
     // A document that takes a few seconds to parse.

@@ -15,7 +15,6 @@ use tower_lsp::{Client, LanguageServer, LspService, Server};
 struct DocumentState {
     text: String,
     language_id: Option<String>,
-    version: i32,
 }
 
 #[derive(Debug)]
@@ -130,7 +129,6 @@ impl LanguageServer for Backend {
             DocumentState {
                 text: document.text,
                 language_id: Some(document.language_id),
-                version: document.version,
             },
         );
     }
@@ -141,7 +139,6 @@ impl LanguageServer for Backend {
         if let Some(change) = params.content_changes.last() {
             entry.text = change.text.clone();
         }
-        entry.version = params.text_document.version;
     }
 
     async fn did_close(&self, params: DidCloseTextDocumentParams) {
@@ -171,8 +168,7 @@ impl LanguageServer for Backend {
         }
 
         let language_id = language_id.to_string();
-        let text = doc.text.clone();
-        let version = doc.version;
+        let text: Arc<str> = doc.text.as_str().into();
         // Release the lock before parsing, so that document updates are not
         // blocked meanwhile.
         drop(documents);
@@ -196,8 +192,10 @@ impl LanguageServer for Backend {
         };
         // The parse runs off the async runtime, so that the server keeps
         // handling other messages.
+        let parsed = Arc::clone(&text);
         let result = tokio::task::spawn_blocking(move || {
             let _guard = guard;
+            let text = parsed;
             let options = FormatOptions {
                 frontmatter_exclude_keys: &config.frontmatter_exclude_keys,
             };
@@ -213,9 +211,11 @@ impl LanguageServer for Backend {
 
         // The edits are for the text when the request arrived. The client may
         // apply them to the current text, where they would replace other
-        // characters.
+        // characters. The text is compared rather than the version, which may
+        // start again from the same number when the document is closed and
+        // opened again.
         let documents = self.documents.read().await;
-        if documents.get(uri).map(|doc| doc.version) != Some(version) {
+        if documents.get(uri).map(|doc| doc.text.as_str()) != Some(&*text) {
             return Err(Error {
                 code: ErrorCode::ContentModified,
                 message: format!("{uri}: skipped formatting, the document changed meanwhile")
