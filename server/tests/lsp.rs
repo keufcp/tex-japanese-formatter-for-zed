@@ -439,6 +439,27 @@ fn invalid_frontmatter_is_reported() {
 }
 
 #[test]
+fn failed_parse_without_literal_autolinks_is_reported() {
+    let mut client = Client::start(json!({ "targetLanguages": ["mdx"] }));
+    let text = "API（https://example.com/q={a b}）を参照、です。\n\n別の段落、です。https://x.com/`a`）後、\n";
+    client.open("file:///doc.mdx", "mdx", text);
+    let edits = client.format("file:///doc.mdx");
+    // Only the tail of the second link is left as it is.
+    assert_eq!(
+        apply(text, &edits),
+        "API（https://example.com/q={a b}）を参照，です．\n\n別の段落，です．https://x.com/`a`）後、\n"
+    );
+    let warning = client.expect_warning();
+    assert!(warning.starts_with("file:///doc.mdx: "), "{warning}");
+    assert!(
+        warning.contains(
+            "unconverted at line 3, could not parse the document without literal autolinks: 1:32:"
+        ),
+        "{warning}"
+    );
+}
+
+#[test]
 fn server_keeps_responding_after_a_parser_panic() {
     let mut client = Client::start(json!({ "targetLanguages": ["markdown", "latex"] }));
     // markdown-rs 1.0.0 panics on this unfinished document.

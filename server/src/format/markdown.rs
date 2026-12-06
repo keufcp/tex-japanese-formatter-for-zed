@@ -425,15 +425,19 @@ fn run_on_parser_thread<T: Send>(
     })
 }
 
-fn parse(text: &str, flavor: Flavor, literal_autolinks: bool) -> Result<Node, String> {
+fn parse(
+    text: &str,
+    flavor: Flavor,
+    literal_autolinks: bool,
+) -> Result<Node, markdown::message::Message> {
     let mut options = parse_options(flavor, text);
     options.constructs.gfm_autolink_literal = literal_autolinks;
     markdown::to_mdast(text, &options)
-        .map_err(|message| format!("failed to parse document: {message}"))
 }
 
 fn analyze(text: &str, flavor: Flavor, options: &FormatOptions) -> Result<Conversion, String> {
-    let tree = parse(text, flavor, true)?;
+    let tree = parse(text, flavor, true)
+        .map_err(|message| format!("failed to parse document: {message}"))?;
 
     let mut ranges = Vec::new();
     let mut warnings = Vec::new();
@@ -452,7 +456,7 @@ fn analyze(text: &str, flavor: Flavor, options: &FormatOptions) -> Result<Conver
     let mut tails = Vec::new();
     collect(&tree, text, &mut prose, &mut tails);
     if !tails.is_empty() {
-        prose = prose_without_literal_autolinks(text, flavor, prose, tails);
+        prose = prose_without_literal_autolinks(text, flavor, prose, tails, &mut warnings);
     }
     ranges.extend(prose);
     Ok(Conversion { ranges, warnings })
@@ -469,15 +473,37 @@ fn analyze(text: &str, flavor: Flavor, options: &FormatOptions) -> Result<Conver
 /// So, when a link may take in such constructs, the document is parsed again
 /// without literal autolinks, and only what both parses take as prose is
 /// converted. If the second parse fails, the tails of such links are left
-/// unconverted.
+/// unconverted, with a warning.
 fn prose_without_literal_autolinks(
     text: &str,
     flavor: Flavor,
     prose: Vec<Range<usize>>,
     tails: Vec<Range<usize>>,
+    warnings: &mut Vec<String>,
 ) -> Vec<Range<usize>> {
-    let Ok(tree) = parse(text, flavor, false) else {
-        return prose;
+    let tree = match parse(text, flavor, false) {
+        Ok(tree) => tree,
+        Err(message) => {
+            let mut lines: Vec<usize> = tails
+                .iter()
+                .filter(|tail| !tail.is_empty())
+                .map(|tail| line_breaks(&text[..tail.start]) + 1)
+                .collect();
+            lines.dedup();
+            if !lines.is_empty() {
+                let label = if lines.len() == 1 { "line" } else { "lines" };
+                let lines = lines
+                    .iter()
+                    .map(usize::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                warnings.push(format!(
+                    "left the text right after URLs without `<>` unconverted at {label} {lines}, \
+                     could not parse the document without literal autolinks: {message}"
+                ));
+            }
+            return prose;
+        }
     };
     let mut plain = Vec::new();
     collect(&tree, text, &mut plain, &mut Vec::new());
@@ -1743,6 +1769,62 @@ mod tests {
 
         let input = "---\ntitle: 題、\n---\n本文、\n";
         let conversion = convertible_ranges(input, Flavor::Markdown, &options).unwrap();
+        assert!(conversion.warnings.is_empty());
+    }
+
+    #[test]
+    fn failed_parse_without_literal_autolinks_is_reported() {
+        use super::{Flavor, convertible_ranges};
+        use crate::format::{FormatOptions, apply};
+
+        let options = FormatOptions {
+            frontmatter_exclude_keys: &[],
+        };
+        // Without literal autolinks, `{a b}` is an invalid expression, so the
+        // second parse fails. The tails of links that may take in other
+        // constructs are left as they are, even those of other links.
+        for (input, expected, lines) in [
+            (
+                "API（https://example.com/q={a b}）を参照、です。\n\n別の段落、です。https://x.com/`a`）後、\n",
+                "API（https://example.com/q={a b}）を参照，です．\n\n別の段落，です．https://x.com/`a`）後、\n",
+                "at line 3,",
+            ),
+            (
+                "公式（https://example.com/{a、）です。\n",
+                "公式（https://example.com/{a、）です。\n",
+                "at line 1,",
+            ),
+            (
+                "\u{feff}a（https://x.com/[a]）、\nb（https://x.com/`c`）、\nc https://x.com/{a b}\n",
+                "\u{feff}a（https://x.com/[a]）、\nb（https://x.com/`c`）、\nc https://x.com/{a b}\n",
+                "at lines 1, 2,",
+            ),
+        ] {
+            let conversion = convertible_ranges(input, Flavor::Mdx, &options).unwrap();
+            assert_eq!(apply(input, &conversion.ranges), expected);
+            assert_eq!(conversion.warnings.len(), 1, "{input}");
+            let warning = &conversion.warnings[0];
+            assert!(warning.contains(lines), "{warning}");
+            assert!(warning.contains("without literal autolinks: "), "{warning}");
+        }
+
+        // The link ends at the space and has no tail, so nothing is left
+        // unconverted.
+        let input = "本文、https://example.com/q={a b}\n";
+        let conversion = convertible_ranges(input, Flavor::Mdx, &options).unwrap();
+        assert_eq!(
+            apply(input, &conversion.ranges),
+            "本文，https://example.com/q={a b}\n"
+        );
+        assert!(conversion.warnings.is_empty());
+
+        // The second parse succeeds.
+        let input = "公式（https://example.com）は{'、'}です。\n";
+        let conversion = convertible_ranges(input, Flavor::Mdx, &options).unwrap();
+        assert_eq!(
+            apply(input, &conversion.ranges),
+            "公式（https://example.com）は{'、'}です．\n"
+        );
         assert!(conversion.warnings.is_empty());
     }
 
