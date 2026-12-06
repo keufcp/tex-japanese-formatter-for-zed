@@ -449,6 +449,11 @@ fn has_unquoted_angle_bracket(inner: &str) -> bool {
 /// are skipped. An opening tag without a closing tag among the later siblings
 /// is ignored, so that a missing or misplaced closing tag does not hide the
 /// rest of the text.
+///
+/// Tags are matched by name only. With misnested tags such as
+/// `<kbd><code></kbd>c</code>`, browsers close `code` at `</kbd>` and open it
+/// again before `c`, but `c` is converted here: such HTML is invalid, and
+/// following how browsers rebuild it is not worth the complexity.
 fn collect(root: &Node, text: &str, ranges: &mut Vec<Range<usize>>) {
     // Each entry is a list of siblings, the closing tags of code elements
     // among them, and the index of the next one to visit.
@@ -786,6 +791,16 @@ mod tests {
         assert_eq!(
             md("前<code>a、<kbd>b、</code>c、</kbd>後、\n"),
             "前<code>a、<kbd>b、</code>c，</kbd>後，\n"
+        );
+    }
+
+    #[test]
+    fn misnested_code_elements_are_matched_by_name_only() {
+        // Browsers show `c、` in a `code` element opened again after
+        // `</kbd>`, but it is converted, as `collect` explains.
+        assert_eq!(
+            md("前<kbd>a、<code>b、</kbd>c、</code>後、\n"),
+            "前<kbd>a、<code>b、</kbd>c，</code>後，\n"
         );
     }
 
