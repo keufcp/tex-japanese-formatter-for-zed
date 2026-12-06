@@ -21,7 +21,7 @@ pub enum Flavor {
     Mdx,
 }
 
-fn parse_options(flavor: Flavor) -> ParseOptions {
+fn parse_options(flavor: Flavor, text: &str) -> ParseOptions {
     let base = match flavor {
         Flavor::Markdown => Constructs::gfm(),
         Flavor::Mdx => Constructs {
@@ -45,6 +45,8 @@ fn parse_options(flavor: Flavor) -> ParseOptions {
         },
     };
 
+    // The callbacks outlive `text`, so they hold a copy.
+    let document = text.trim_end().to_string();
     ParseOptions {
         constructs: Constructs {
             frontmatter: true,
@@ -53,7 +55,9 @@ fn parse_options(flavor: Flavor) -> ParseOptions {
             ..constructs
         },
         // ESM is only recognised when a parse function is given.
-        mdx_esm_parse: matches!(flavor, Flavor::Mdx).then(|| Box::new(esm_signal) as Box<_>),
+        mdx_esm_parse: matches!(flavor, Flavor::Mdx).then(|| {
+            Box::new(move |source: &str| esm_signal(source, ends(&document, source))) as Box<_>
+        }),
         // Without a parse function, an expression ends at the `}` that
         // balances the braces, even if it is inside a string or a comment.
         mdx_expression_parse: matches!(flavor, Flavor::Mdx)
@@ -62,12 +66,22 @@ fn parse_options(flavor: Flavor) -> ParseOptions {
     }
 }
 
+/// Whether the lines of `source` end `document`, which is trimmed at the end.
+/// Only then can the ESM block not go on, as no lines are left to add.
+fn ends(document: &str, source: &str) -> bool {
+    let source = source.trim_end();
+    document
+        .strip_suffix(source)
+        .is_some_and(|before| before.is_empty() || before.ends_with(['\n', '\r']))
+}
+
 /// Parses an MDX ESM block (`import` / `export`) with a JavaScript parser.
 ///
 /// markdown-rs calls this at each blank line. If the code ends in the middle
 /// of a statement (e.g. a blank line inside an exported function), `Eof`
-/// asks it to feed more lines.
-fn esm_signal(source: &str) -> MdxSignal {
+/// asks it to feed more lines. `at_end` tells that the block ends the
+/// document, so that no lines are left to feed.
+fn esm_signal(source: &str, at_end: bool) -> MdxSignal {
     let allocator = Allocator::default();
     let result = Parser::new(&allocator, source, SourceType::jsx()).parse();
     // Like mdx-js, only import and export declarations are allowed, so that
@@ -92,7 +106,7 @@ fn esm_signal(source: &str) -> MdxSignal {
         source,
         source.trim_end().len(),
         0,
-        Code::Esm,
+        Code::Esm { at_end },
     )
 }
 
@@ -224,7 +238,11 @@ enum Code {
     /// longer reaches the end, and is reported where it is. So any error that
     /// reaches the end asks for more input, such as text in JSX, which oxc
     /// reports as an unexpected token up to the end.
-    Esm,
+    ///
+    /// At the end of the document, markdown-rs would report `Eof` at the end
+    /// rather than where the error is, so every error is reported where it
+    /// is.
+    Esm { at_end: bool },
     /// After `Eof`, markdown-rs reads on to the next `}`, and if there is
     /// none, reports the error at the end of the document. So only errors
     /// that cut the code short ask for more input: "Expected `}` but found
@@ -257,7 +275,7 @@ fn signal(
     let source_name = Box::new("tex-japanese-formatter".to_string());
     let rule_id = Box::new(
         match code {
-            Code::Esm => "esm",
+            Code::Esm { .. } => "esm",
             Code::Expression { .. } => "expression",
         }
         .to_string(),
@@ -276,7 +294,7 @@ fn signal(
         error.message.starts_with("Unterminated") || source[start..].starts_with('/')
     };
     let needs_more = spans.iter().any(|&(start, end)| match code {
-        Code::Esm => end >= content_end,
+        Code::Esm { at_end } => !at_end && end >= content_end,
         Code::Expression { closing_brace } => {
             closing_brace != Some(start)
                 && (start >= content_end || (end >= content_end && unterminated(start)))
@@ -357,7 +375,7 @@ fn run_on_parser_thread<T: Send>(
 }
 
 fn analyze(text: &str, flavor: Flavor, options: &FormatOptions) -> Result<Conversion, String> {
-    let tree = markdown::to_mdast(text, &parse_options(flavor))
+    let tree = markdown::to_mdast(text, &parse_options(flavor, text))
         .map_err(|message| format!("failed to parse document: {message}"))?;
 
     let mut ranges = Vec::new();
@@ -919,7 +937,7 @@ mod tests {
         use super::esm_signal;
         use markdown::MdxSignal;
 
-        let kind = |source: &str| match esm_signal(source) {
+        let kind = |source: &str| match esm_signal(source, false) {
             MdxSignal::Ok => "ok",
             MdxSignal::Eof(..) => "eof",
             MdxSignal::Error(..) => "error",
@@ -1311,6 +1329,26 @@ mod tests {
         // added to the code, and then the error is reported where it is.
         let error = format("mdx", "a\n\nexport const a = x as any\n\nb\n\nc\n", &[]).unwrap_err();
         assert!(error.contains(" 3:18: Type assertion"), "{error}");
+    }
+
+    #[test]
+    fn mdx_esm_errors_at_the_end_of_the_document_point_at_the_error() {
+        // No lines are left to add, so the error is reported where it is,
+        // not at the end of the document (3:1). Columns count bytes.
+        for input in [
+            "export const a = 1\n本文、\n",
+            "export const a = 1\r\n本文、\r\n\r\n",
+            "a\n\nexport const a = 1\n本文、",
+        ] {
+            let error = format("mdx", input, &[]).unwrap_err();
+            assert!(error.contains(":7: Invalid Character `、`"), "{error}");
+        }
+        // An unfinished statement is reported at the brace left open.
+        let error = format("mdx", "a\n\nexport function f() {\n\n  1\n", &[]).unwrap_err();
+        assert!(error.contains(" 3:21: Expected `}`"), "{error}");
+        // A block that only looks like the end of the document goes on.
+        let input = "export const a = [\n\n  '、',\n]\n\n> export const a = [\n";
+        assert!(format("mdx", input, &[]).is_ok());
     }
 
     #[test]
