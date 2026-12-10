@@ -5,7 +5,8 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use markdown::mdast::{Node, ReferenceKind};
+use markdown::mdast::{Image, ImageReference, Node, ReferenceKind};
+use markdown::message::Message;
 use markdown::{Constructs, MdxExpressionKind, MdxSignal, ParseOptions};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{Expression, ObjectPropertyKind};
@@ -429,14 +430,16 @@ fn parse(
     text: &str,
     flavor: Flavor,
     literal_autolinks: bool,
-) -> Result<Node, markdown::message::Message> {
+    images: bool,
+) -> Result<Node, Message> {
     let mut options = parse_options(flavor, text);
     options.constructs.gfm_autolink_literal = literal_autolinks;
+    options.constructs.label_start_image = images;
     markdown::to_mdast(text, &options)
 }
 
 fn analyze(text: &str, flavor: Flavor, options: &FormatOptions) -> Result<Conversion, String> {
-    let tree = parse(text, flavor, true)
+    let tree = parse(text, flavor, true, true)
         .map_err(|message| format!("failed to parse document: {message}"))?;
 
     let mut ranges = Vec::new();
@@ -474,7 +477,9 @@ fn analyze(text: &str, flavor: Flavor, options: &FormatOptions) -> Result<Conver
 /// without literal autolinks, and only what both parses take as prose is
 /// converted. If the second parse fails, how the paragraph or other block
 /// such a link is in is parsed without it is unknown, so the whole block is
-/// left unconverted, with a warning.
+/// left unconverted, with a warning. This includes links in the labels of
+/// references and the alt text of images, which are not converted but may
+/// take in what makes the second parse fail.
 fn prose_without_literal_autolinks(
     text: &str,
     flavor: Flavor,
@@ -482,65 +487,143 @@ fn prose_without_literal_autolinks(
     links: Vec<LiteralAutolink>,
     warnings: &mut Vec<String>,
 ) -> Vec<Range<usize>> {
-    let tree = match parse(text, flavor, false) {
+    let tree = match parse(text, flavor, false, true) {
         Ok(tree) => tree,
         Err(message) => {
-            // The links, and so their blocks, are in document order, so each
-            // list below is walked once rather than searched for each link.
-            let mut blocks: Vec<Range<usize>> =
-                links.iter().map(|link| link.block.clone()).collect();
-            blocks.dedup();
-            let converts = |range: &Range<usize>| {
-                text[range.clone()]
-                    .chars()
-                    .any(|c| replacement(c).is_some())
-            };
-            // Whether each block has text to convert, in a tail or elsewhere.
-            let mut converted = vec![false; blocks.len()];
-            let mut index = 0;
-            for link in &links {
-                while blocks[index] != link.block {
-                    index += 1;
-                }
-                converted[index] |= converts(&link.tail);
-            }
-            let mut index = 0;
-            for overlap in intersect(&prose, &blocks) {
-                while blocks[index].end <= overlap.start {
-                    index += 1;
-                }
-                converted[index] |= converts(&overlap);
-            }
-            let mut lines = Vec::new();
-            let (mut counted, mut breaks) = (0, 0);
-            for (block, _) in blocks.iter().zip(converted).filter(|(_, c)| *c) {
-                breaks += line_breaks(&text[counted..block.start]);
-                counted = block.start;
-                lines.push(breaks + 1);
-            }
-            // Table cells on the same line.
-            lines.dedup();
-            if !lines.is_empty() {
-                let label = if lines.len() == 1 { "line" } else { "lines" };
-                let lines = lines
-                    .iter()
-                    .map(usize::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                warnings.push(format!(
-                    "left the paragraphs with URLs without `<>` unconverted at {label} {lines}, \
-                     could not parse the document without literal autolinks: {message}"
-                ));
-            }
-            return intersect(&prose, &complement(&blocks, text.len()));
+            let parse_without_images = || parse(text, flavor, true, false);
+            return prose_outside_links(
+                text,
+                prose,
+                links,
+                &message,
+                parse_without_images,
+                warnings,
+            );
         }
     };
     let mut plain = Vec::new();
     collect(&tree, text, &mut plain, &mut Vec::new());
-    let tails = links.into_iter().map(|link| link.tail);
+    let tails = links.into_iter().filter_map(|link| link.tail);
     let mut prose: Vec<Range<usize>> = prose.into_iter().chain(tails).collect();
     prose.sort_by_key(|range| range.start);
     intersect(&prose, &plain)
+}
+
+/// The prose outside the blocks with `links`, for a document that cannot be
+/// parsed without literal autolinks (`message`). A warning lists the lines of
+/// the blocks that have text to convert.
+///
+/// For images whose alt text may hold a link, `parse_without_images` is
+/// called to find out (see `links_in_alt_text`). If it fails, they are taken
+/// to hold one, with a warning.
+fn prose_outside_links(
+    text: &str,
+    prose: Vec<Range<usize>>,
+    mut links: Vec<LiteralAutolink>,
+    message: &Message,
+    parse_without_images: impl FnOnce() -> Result<Node, Message>,
+    warnings: &mut Vec<String>,
+) -> Vec<Range<usize>> {
+    let mut unchecked = None;
+    if links.iter().any(|link| link.in_alt_text) {
+        match parse_without_images() {
+            Ok(tree) => links = links_in_alt_text(text, links, &tree),
+            Err(error) => unchecked = Some(error),
+        }
+    }
+    // The links, and so their blocks, are in document order, so each list
+    // below is walked once rather than searched for each link.
+    let mut blocks: Vec<Range<usize>> = links.iter().map(|link| link.block.clone()).collect();
+    blocks.dedup();
+    let converts = |range: &Range<usize>| {
+        text[range.clone()]
+            .chars()
+            .any(|c| replacement(c).is_some())
+    };
+    // Whether each block has text to convert, in a tail or elsewhere, and
+    // whether it has an image whose alt text was not checked.
+    let mut converted = vec![false; blocks.len()];
+    let mut unchecked_images = vec![false; blocks.len()];
+    let mut index = 0;
+    for link in &links {
+        while blocks[index] != link.block {
+            index += 1;
+        }
+        converted[index] |= link.tail.as_ref().is_some_and(converts);
+        unchecked_images[index] |= link.in_alt_text;
+    }
+    let mut index = 0;
+    for overlap in intersect(&prose, &blocks) {
+        while blocks[index].end <= overlap.start {
+            index += 1;
+        }
+        converted[index] |= converts(&overlap);
+    }
+    let mut lines = Vec::new();
+    let mut image_lines = Vec::new();
+    let (mut counted, mut breaks) = (0, 0);
+    for (index, block) in blocks.iter().enumerate().filter(|&(i, _)| converted[i]) {
+        breaks += line_breaks(&text[counted..block.start]);
+        counted = block.start;
+        lines.push(breaks + 1);
+        if unchecked_images[index] {
+            image_lines.push(breaks + 1);
+        }
+    }
+    if !lines.is_empty() {
+        warnings.push(format!(
+            "left the paragraphs with URLs without `<>` unconverted at {}, \
+             could not parse the document without literal autolinks: {message}",
+            describe_lines(lines)
+        ));
+    }
+    if let Some(error) = unchecked
+        && !image_lines.is_empty()
+    {
+        warnings.push(format!(
+            "took the images with `` ` ``, `$`, `[`, `]` or `{{` in their alt text to have \
+             URLs without `<>` at {}, could not parse the document without images: {error}",
+            describe_lines(image_lines)
+        ));
+    }
+    intersect(&prose, &complement(&blocks, text.len()))
+}
+
+/// `line 1` or `lines 1, 3`. Table cells on the same line are one line.
+fn describe_lines(mut lines: Vec<usize>) -> String {
+    lines.dedup();
+    let label = if lines.len() == 1 { "line" } else { "lines" };
+    let lines: Vec<String> = lines.iter().map(usize::to_string).collect();
+    format!("{label} {}", lines.join(", "))
+}
+
+/// markdown-rs keeps the alt text of an image only as a string, so a literal
+/// autolink in it is not in the tree, and `links` only has the images whose
+/// alt text may hold one. To find out, `without_images` is the document
+/// parsed without images: `![alt](url)` is then `!` and a link with the alt
+/// text as its children. Only the text inside blocks is parsed differently,
+/// so the blocks stay the same.
+///
+/// Returns `links` without the images that hold none.
+fn links_in_alt_text(
+    text: &str,
+    links: Vec<LiteralAutolink>,
+    without_images: &Node,
+) -> Vec<LiteralAutolink> {
+    let mut found = Vec::new();
+    collect(without_images, text, &mut Vec::new(), &mut found);
+    // Both lists are in document order.
+    let mut found = found.iter().map(|link| link.range.start).peekable();
+    links
+        .into_iter()
+        .filter(|link| {
+            if !link.in_alt_text {
+                return true;
+            }
+            while found.next_if(|&start| start < link.range.start).is_some() {}
+            found.peek().is_some_and(|start| link.range.contains(start))
+        })
+        .collect()
 }
 
 /// The parts of `0..len` that none of `ranges`, sorted by start, covers.
@@ -597,19 +680,22 @@ fn is_autolink(node: &Node, text: &str) -> bool {
 ///
 /// Returns the tail, empty if there is none, and whether the link may take
 /// in constructs other than prose, which `prose_without_literal_autolinks`
-/// takes out. Such constructs start or end with one of `` `$[]{ ``.
+/// takes out. Such constructs start or end with one of `CONSTRUCT_MARKS`.
 ///
 /// `<https://...>` ends at the `>`, so it is left as it is.
-fn literal_autolink_tail(node: &Node, text: &str) -> Option<(Range<usize>, bool)> {
-    let range = byte_range(node)?;
+fn literal_autolink_tail(range: &Range<usize>, text: &str) -> Option<(Range<usize>, bool)> {
     let source = &text[range.clone()];
     if source.starts_with('<') {
         return None;
     }
     let start = source.find(|c: char| !c.is_ascii()).unwrap_or(source.len());
-    let constructs = source.contains(['`', '$', '[', ']', '{']);
+    let constructs = source.contains(CONSTRUCT_MARKS);
     Some((range.start + start..range.end, constructs))
 }
+
+/// The characters that code, math, links and MDX expressions start or end
+/// with.
+const CONSTRUCT_MARKS: [char; 5] = ['`', '$', '[', ']', '{'];
 
 /// HTML elements whose content is code rather than prose.
 const CODE_ELEMENTS: [&str; 6] = ["code", "kbd", "samp", "pre", "script", "style"];
@@ -666,9 +752,30 @@ fn has_unquoted_angle_bracket(inner: &str) -> bool {
 /// A GFM literal autolink that may take in constructs other than prose (see
 /// `literal_autolink_tail`).
 struct LiteralAutolink {
-    tail: Range<usize>,
+    /// The link, or the image whose alt text may hold it.
+    range: Range<usize>,
+    /// `None` in the label of a reference or the alt text of an image, which
+    /// are not prose.
+    tail: Option<Range<usize>>,
     /// The paragraph, heading, table cell or other block the link is in.
     block: Range<usize>,
+    /// Whether the link may be in the alt text of the image at `range`.
+    /// Whether it is, is only found out if needed (see `links_in_alt_text`).
+    in_alt_text: bool,
+}
+
+/// In `[label]` and `[label][]` the text is also the label that must match
+/// the definition, so converting it would break the link. A literal autolink
+/// in it is still collected.
+fn is_label(node: &Node) -> bool {
+    matches!(
+        node,
+        Node::LinkReference(reference)
+            if matches!(
+                reference.reference_kind,
+                ReferenceKind::Shortcut | ReferenceKind::Collapsed
+            )
+    )
 }
 
 /// Inline nodes, which are inside the same block as their parent.
@@ -685,7 +792,8 @@ fn is_inline(node: &Node) -> bool {
 }
 
 /// Collects the ranges of prose in the tree into `ranges`, and the literal
-/// autolinks that may take in other constructs into `links`. The tree is
+/// autolinks that may take in other constructs into `links`, also those that
+/// are not in prose, such as in the label of a reference. The tree is
 /// walked with a stack of its own instead of recursion, so that deep nesting
 /// does not use up the call stack.
 ///
@@ -706,12 +814,18 @@ fn collect(
     links: &mut Vec<LiteralAutolink>,
 ) {
     // Each entry is a list of siblings, the closing tags of code elements
-    // among them, the index of the next one to visit, and the range of the
-    // block they are in.
-    let mut stack = vec![(std::slice::from_ref(root), HashMap::new(), 0, 0..text.len())];
+    // among them, the index of the next one to visit, the range of the block
+    // they are in, and whether they are prose.
+    let mut stack = vec![(
+        std::slice::from_ref(root),
+        HashMap::new(),
+        0,
+        0..text.len(),
+        true,
+    )];
     while let Some(top) = stack.last_mut() {
-        let (siblings, closes, index, block) = top;
-        let block = block.clone();
+        let (siblings, closes, index, block, prose) = top;
+        let (block, prose) = (block.clone(), *prose);
         let Some(node) = siblings.get(*index) else {
             stack.pop();
             continue;
@@ -721,12 +835,14 @@ fn collect(
             continue;
         }
         *index += 1;
-        if let Some(children) = visit(node, text, &block, ranges, links) {
+        let found = if prose { Some(&mut *ranges) } else { None };
+        if let Some(children) = visit(node, text, &block, found, links) {
             let block = match byte_range(node) {
                 Some(range) if !is_inline(node) => range,
                 _ => block,
             };
-            stack.push((children, code_closes(children), 0, block));
+            let prose = prose && !is_label(node);
+            stack.push((children, code_closes(children), 0, block, prose));
         }
     }
 }
@@ -763,19 +879,24 @@ fn code_tag(node: &Node) -> Option<(usize, bool)> {
     Some((element, closing))
 }
 
-/// Adds the range of a text node or the tail of a literal autolink, or the
-/// link itself if it may take in other constructs, and returns the children
-/// to visit next. `block` is the range of the block the node is in.
+/// Adds the range of a text node or the tail of a literal autolink to
+/// `ranges`, or the link to `links` if it may take in other constructs, and
+/// returns the children to visit next. `block` is the range of the block the
+/// node is in. `ranges` is `None` where the node is not prose, as in the
+/// label of a reference, but links there are still added.
 fn visit<'a>(
     node: &'a Node,
     text: &str,
     block: &Range<usize>,
-    ranges: &mut Vec<Range<usize>>,
+    ranges: Option<&mut Vec<Range<usize>>>,
     links: &mut Vec<LiteralAutolink>,
 ) -> Option<&'a [Node]> {
+    let prose = ranges.is_some();
     match node {
         Node::Text(_) => {
-            ranges.extend(byte_range(node));
+            if let Some(ranges) = ranges {
+                ranges.extend(byte_range(node));
+            }
             None
         }
         // MDX: `<code>`, `<kbd>`, ... are elements whose content is code.
@@ -792,24 +913,34 @@ fn visit<'a>(
         // Handled in `convertible_ranges`.
         Node::Yaml(_) => None,
         Node::Link(_) if is_autolink(node, text) => {
-            match literal_autolink_tail(node, text) {
-                Some((tail, true)) => links.push(LiteralAutolink {
-                    tail,
+            let range = byte_range(node)?;
+            match (literal_autolink_tail(&range, text), ranges) {
+                (Some((tail, true)), _) => links.push(LiteralAutolink {
+                    range,
+                    tail: prose.then_some(tail),
                     block: block.clone(),
+                    in_alt_text: false,
                 }),
-                Some((tail, false)) if !tail.is_empty() => ranges.push(tail),
+                (Some((tail, false)), Some(ranges)) if !tail.is_empty() => ranges.push(tail),
                 _ => {}
             }
             None
         }
-        // In `[label]` and `[label][]` the text is also the label that must
-        // match the definition, so converting it would break the link.
-        Node::LinkReference(reference)
-            if matches!(
-                reference.reference_kind,
-                ReferenceKind::Shortcut | ReferenceKind::Collapsed
-            ) =>
-        {
+        // Alt text is not prose, but a literal autolink in it may take in
+        // other constructs. markdown-rs keeps alt text only as a string, in
+        // which the text of such a link stays as it is. So without
+        // `CONSTRUCT_MARKS` in it, there is none.
+        Node::Image(Image { alt, .. }) | Node::ImageReference(ImageReference { alt, .. }) => {
+            if alt.contains(CONSTRUCT_MARKS)
+                && let Some(range) = byte_range(node)
+            {
+                links.push(LiteralAutolink {
+                    range,
+                    tail: None,
+                    block: block.clone(),
+                    in_alt_text: true,
+                });
+            }
             None
         }
         // Leaves that are not prose.
@@ -822,8 +953,6 @@ fn visit<'a>(
         | Node::MdxFlowExpression(_)
         | Node::MdxTextExpression(_)
         | Node::Toml(_)
-        | Node::Image(_)
-        | Node::ImageReference(_)
         | Node::Definition(_)
         | Node::FootnoteReference(_)
         | Node::Break(_)
@@ -1936,6 +2065,23 @@ mod tests {
                 "注[^注、https://a.example/]です。\n\n次、https://b.example/{a\n\n[^注、https://a.example/]: 脚注，\n",
                 "at lines 1, 3,",
             ),
+            // Links in alt text and labels, which are not converted, take in
+            // what makes the second parse fail (reported in review).
+            (
+                "![図 https://a.example/{a](a.png)、です。b}\n\n次、https://d.example/`x`、\n",
+                "![図 https://a.example/{a](a.png)、です。b}\n\n次、https://d.example/`x`、\n",
+                "at lines 1, 3,",
+            ),
+            (
+                "前、![図 https://a.example/{a][r]、です。b}\n\n本文、\n\n[r]: a.png\n",
+                "前、![図 https://a.example/{a][r]、です。b}\n\n本文，\n\n[r]: a.png\n",
+                "at line 1,",
+            ),
+            (
+                "[公式 https://a.example/{a b}]、です。\n\n本文、\n\n[公式 https://a.example/{a b}]: https://c.example\n",
+                "[公式 https://a.example/{a b}]、です。\n\n本文，\n\n[公式 https://a.example/{a b}]: https://c.example\n",
+                "at line 1,",
+            ),
         ] {
             let conversion = convertible_ranges(input, Flavor::Mdx, &options).unwrap();
             assert_eq!(apply(input, &conversion.ranges), expected);
@@ -1972,6 +2118,106 @@ mod tests {
             "前，[公式、https://a.example/]です．\n\n[公式、https://a.example/]: https://c.example\n"
         );
         assert!(conversion.warnings.is_empty());
+
+        // Alt text is left as it is, with or without links in it.
+        for (input, expected) in [
+            (
+                "![図 https://a.example/`、`](a.png)、です。\n",
+                "![図 https://a.example/`、`](a.png)，です．\n",
+            ),
+            (
+                "![図、https://a.example/](https://b.example/{a})、です。\n",
+                "![図、https://a.example/](https://b.example/{a})，です．\n",
+            ),
+            (
+                "[公式、https://a.example/`、`]です。\n\n[公式、https://a.example/`、`]: https://c.example\n",
+                "[公式、https://a.example/`、`]です．\n\n[公式、https://a.example/`、`]: https://c.example\n",
+            ),
+            // Without literal autolinks, `` `x](a.png)、` `` is code. With
+            // only the link in the alt text, the document is still parsed
+            // again (reported in review).
+            (
+                "![図 https://a.example/`x](a.png)、`です。\n",
+                "![図 https://a.example/`x](a.png)、`です．\n",
+            ),
+            (
+                "![図 https://a.example/`x][r]、`です。\n\n[r]: a.png\n",
+                "![図 https://a.example/`x][r]、`です．\n\n[r]: a.png\n",
+            ),
+            (
+                "[公式 https://a.example/`x]、`です。\n\n[公式 https://a.example/`x]: https://c.example\n",
+                "[公式 https://a.example/`x]、`です．\n\n[公式 https://a.example/`x]: https://c.example\n",
+            ),
+            // Alt text with `[` but no link.
+            (
+                "![配列 \\[1、2\\]](a.png)、です。\n",
+                "![配列 \\[1、2\\]](a.png)，です．\n",
+            ),
+        ] {
+            let conversion = convertible_ranges(input, Flavor::Mdx, &options).unwrap();
+            assert_eq!(apply(input, &conversion.ranges), expected);
+            assert!(conversion.warnings.is_empty(), "{input}");
+        }
+
+        // When the second parse fails, the blocks with images whose alt text
+        // holds no link are converted.
+        for (input, expected, lines) in [
+            (
+                "![配列 \\[1、2\\]](a.png)、です。\n\n次、https://b.example/{a b}\n",
+                "![配列 \\[1、2\\]](a.png)，です．\n\n次、https://b.example/{a b}\n",
+                "at line 3,",
+            ),
+            (
+                "![配列 \\[1、2\\]](a.png)、です。![図 https://a.example/{a](a.png)\n\n次、https://b.example/`x`、\n",
+                "![配列 \\[1、2\\]](a.png)、です。![図 https://a.example/{a](a.png)\n\n次、https://b.example/`x`、\n",
+                "at lines 1, 3,",
+            ),
+        ] {
+            let conversion = convertible_ranges(input, Flavor::Mdx, &options).unwrap();
+            assert_eq!(apply(input, &conversion.ranges), expected);
+            assert_eq!(conversion.warnings.len(), 1, "{input}");
+            assert!(
+                conversion.warnings[0].contains(lines),
+                "{:?}",
+                conversion.warnings
+            );
+        }
+    }
+
+    #[test]
+    fn images_are_taken_to_hold_links_if_their_alt_text_cannot_be_checked() {
+        use super::{Flavor, Message, collect, parse, prose_outside_links};
+        use crate::format::apply;
+
+        let input = "![配列 \\[1、2\\]](a.png)、です。\n\n![図](a.png)、です。\n\n次、https://b.example/{a b}\n";
+        let tree = parse(input, Flavor::Mdx, true, true).unwrap();
+        let (mut prose, mut links) = (Vec::new(), Vec::new());
+        collect(&tree, input, &mut prose, &mut links);
+        let message = parse(input, Flavor::Mdx, false, true).unwrap_err();
+        let failure = || {
+            Err(Message {
+                place: None,
+                reason: "failure".to_string(),
+                rule_id: Box::new("test".to_string()),
+                source: Box::new("test".to_string()),
+            })
+        };
+        let mut warnings = Vec::new();
+        let ranges = prose_outside_links(input, prose, links, &message, failure, &mut warnings);
+        assert_eq!(
+            apply(input, &ranges),
+            "![配列 \\[1、2\\]](a.png)、です。\n\n![図](a.png)，です．\n\n次、https://b.example/{a b}\n"
+        );
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].contains("at lines 1, 5,"), "{warnings:?}");
+        assert!(
+            warnings[1].contains("alt text to have URLs without `<>` at line 1,"),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings[1].ends_with("without images: failure (test:test)"),
+            "{warnings:?}"
+        );
     }
 
     #[test]
