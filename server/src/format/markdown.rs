@@ -789,18 +789,20 @@ struct LiteralAutolink {
     in_alt_text: bool,
 }
 
-/// In `[label]` and `[label][]` the text is also the label that must match
-/// the definition, so converting it would break the link. A literal autolink
-/// in it is still collected.
-fn is_label(node: &Node) -> bool {
-    matches!(
-        node,
-        Node::LinkReference(reference)
-            if matches!(
-                reference.reference_kind,
-                ReferenceKind::Shortcut | ReferenceKind::Collapsed
-            )
-    )
+/// Nodes whose text is not prose, though literal autolinks in it are still
+/// collected. In `[label]` and `[label][]` the text is also the label that
+/// must match the definition, so converting it would break the link. In MDX,
+/// `<code>`, `<kbd>`, ... are elements whose content is code.
+fn holds_no_prose(node: &Node) -> bool {
+    match node {
+        Node::LinkReference(reference) => matches!(
+            reference.reference_kind,
+            ReferenceKind::Shortcut | ReferenceKind::Collapsed
+        ),
+        Node::MdxJsxTextElement(element) => element.name.as_deref().is_some_and(is_code_element),
+        Node::MdxJsxFlowElement(element) => element.name.as_deref().is_some_and(is_code_element),
+        _ => false,
+    }
 }
 
 /// Inline nodes, which are inside the same block as their parent.
@@ -824,7 +826,7 @@ fn is_inline(node: &Node) -> bool {
 ///
 /// In Markdown, inline HTML is not a tree: `<code>a</code>` is three
 /// siblings. Siblings from the opening to the closing tag of a code element
-/// are skipped. An opening tag without a closing tag among the later siblings
+/// are not prose. An opening tag without a closing tag among the later siblings
 /// is ignored, so that a missing or misplaced closing tag does not hide the
 /// rest of the text.
 ///
@@ -856,7 +858,12 @@ fn collect(
             continue;
         };
         if let Some(&close) = closes.get(index) {
+            // The content of a code element is not prose, but literal
+            // autolinks there are still collected.
+            let siblings: &[Node] = siblings;
+            let content = &siblings[*index + 1..close];
             *index = close + 1;
+            stack.push((content, HashMap::new(), 0, block, false));
             continue;
         }
         *index += 1;
@@ -866,7 +873,7 @@ fn collect(
                 Some(range) if !is_inline(node) => range,
                 _ => block,
             };
-            let prose = prose && !is_label(node);
+            let prose = prose && !holds_no_prose(node);
             stack.push((children, code_closes(children), 0, block, prose));
         }
     }
@@ -922,17 +929,6 @@ fn visit<'a>(
             if let Some(ranges) = ranges {
                 ranges.extend(byte_range(node));
             }
-            None
-        }
-        // MDX: `<code>`, `<kbd>`, ... are elements whose content is code.
-        Node::MdxJsxTextElement(element)
-            if element.name.as_deref().is_some_and(is_code_element) =>
-        {
-            None
-        }
-        Node::MdxJsxFlowElement(element)
-            if element.name.as_deref().is_some_and(is_code_element) =>
-        {
             None
         }
         // Handled in `convertible_ranges`.
@@ -2207,6 +2203,56 @@ mod tests {
                 conversion.warnings
             );
         }
+    }
+
+    #[test]
+    fn literal_autolinks_in_code_elements_are_checked() {
+        // Without literal autolinks, `` `a</code>、です` `` is code. The text
+        // in code elements is not converted, but links there are checked as
+        // elsewhere (reported in review).
+        for (input, expected) in [
+            (
+                "本文<code>https://x.example/`a</code>、です`。\n",
+                "本文<code>https://x.example/`a</code>、です`．\n",
+            ),
+            (
+                "本文<kbd>https://x.example/`a</kbd>、です`。\n",
+                "本文<kbd>https://x.example/`a</kbd>、です`．\n",
+            ),
+            (
+                "本文、<code>https://x.example/a、</code>、です。\n",
+                "本文，<code>https://x.example/a、</code>，です．\n",
+            ),
+        ] {
+            assert_eq!(md(input), expected);
+        }
+        // Found by random testing in review. Without literal autolinks,
+        // `{/* 、 */}` is in the alt text of the image.
+        let input = "![> $、${/* 、 */}<pre>http://b.example[r][]](u)1. [^1]</pre>。\n\n[r]: x\n";
+        assert!(md(input).contains("{/* 、 */}"), "{}", md(input));
+
+        let options = super::FormatOptions {
+            frontmatter_exclude_keys: &[],
+        };
+        // Without literal autolinks, `{a</code>、です}` is an expression that
+        // cannot be parsed.
+        let input = "本文<code>https://x.example/{a</code>、です}。\n\n次、です。\n";
+        let conversion = super::convertible_ranges(input, super::Flavor::Mdx, &options).unwrap();
+        assert_eq!(
+            crate::format::apply(input, &conversion.ranges),
+            "本文<code>https://x.example/{a</code>、です}。\n\n次，です．\n"
+        );
+        assert_eq!(conversion.warnings.len(), 1, "{:?}", conversion.warnings);
+        assert!(conversion.warnings[0].contains("at line 1,"));
+
+        // Both parses take the text after the elements as prose.
+        let input = "<code>https://x.example/`a、`</code>、です。\n\n<pre>\nhttps://x.example/`a、\n</pre>\n\n次、です。\n";
+        let conversion = super::convertible_ranges(input, super::Flavor::Mdx, &options).unwrap();
+        assert_eq!(
+            crate::format::apply(input, &conversion.ranges),
+            "<code>https://x.example/`a、`</code>，です．\n\n<pre>\nhttps://x.example/`a、\n</pre>\n\n次，です．\n"
+        );
+        assert!(conversion.warnings.is_empty(), "{:?}", conversion.warnings);
     }
 
     #[test]
