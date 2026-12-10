@@ -485,22 +485,40 @@ fn prose_without_literal_autolinks(
     let tree = match parse(text, flavor, false) {
         Ok(tree) => tree,
         Err(message) => {
-            let blocks: Vec<Range<usize>> = links.iter().map(|link| link.block.clone()).collect();
+            // The links, and so their blocks, are in document order, so each
+            // list below is walked once rather than searched for each link.
+            let mut blocks: Vec<Range<usize>> =
+                links.iter().map(|link| link.block.clone()).collect();
+            blocks.dedup();
             let converts = |range: &Range<usize>| {
                 text[range.clone()]
                     .chars()
                     .any(|c| replacement(c).is_some())
             };
-            let mut lines: Vec<usize> = links
-                .iter()
-                .filter(|link| {
-                    converts(&link.tail)
-                        || intersect(&prose, std::slice::from_ref(&link.block))
-                            .iter()
-                            .any(converts)
-                })
-                .map(|link| line_breaks(&text[..link.block.start]) + 1)
-                .collect();
+            // Whether each block has text to convert, in a tail or elsewhere.
+            let mut converted = vec![false; blocks.len()];
+            let mut index = 0;
+            for link in &links {
+                while blocks[index] != link.block {
+                    index += 1;
+                }
+                converted[index] |= converts(&link.tail);
+            }
+            let mut index = 0;
+            for overlap in intersect(&prose, &blocks) {
+                while blocks[index].end <= overlap.start {
+                    index += 1;
+                }
+                converted[index] |= converts(&overlap);
+            }
+            let mut lines = Vec::new();
+            let (mut counted, mut breaks) = (0, 0);
+            for (block, _) in blocks.iter().zip(converted).filter(|(_, c)| *c) {
+                breaks += line_breaks(&text[counted..block.start]);
+                counted = block.start;
+                lines.push(breaks + 1);
+            }
+            // Table cells on the same line.
             lines.dedup();
             if !lines.is_empty() {
                 let label = if lines.len() == 1 { "line" } else { "lines" };
@@ -1954,6 +1972,25 @@ mod tests {
             "前，[公式、https://a.example/]です．\n\n[公式、https://a.example/]: https://c.example\n"
         );
         assert!(conversion.warnings.is_empty());
+    }
+
+    #[test]
+    fn failed_parse_with_many_literal_autolinks_takes_linear_time() {
+        use super::{Flavor, convertible_ranges};
+        use crate::format::{FormatOptions, apply};
+
+        // Counting the line breaks from the start of the document for each
+        // link took seconds here (reported in review).
+        let mut input = "https://a.example/`x` 、\n\n".repeat(10_000);
+        input.push_str("https://b.example/{a b}\n");
+        let options = FormatOptions {
+            frontmatter_exclude_keys: &[],
+        };
+        let conversion = convertible_ranges(&input, Flavor::Mdx, &options).unwrap();
+        assert_eq!(apply(&input, &conversion.ranges), input);
+        let warning = &conversion.warnings[0];
+        assert!(warning.contains("at lines 1, 3, 5, "), "{warning}");
+        assert!(warning.contains(", 19999, could not"), "{warning}");
     }
 
     #[test]
