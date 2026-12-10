@@ -1,27 +1,15 @@
-use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+mod config;
+mod format;
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use config::FormatterConfig;
+use format::FormatOptions;
 use tokio::sync::RwLock;
-use tower_lsp::jsonrpc::Result;
+use tower_lsp::jsonrpc::{Error, ErrorCode, Result};
 use tower_lsp::lsp_types::*;
 use tower_lsp::{Client, LanguageServer, LspService, Server};
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct FormatterConfig {
-    enabled: bool,
-    format_on_save: bool,
-    target_languages: Vec<String>,
-}
-
-impl Default for FormatterConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            format_on_save: true,
-            target_languages: vec!["latex".to_string()],
-        }
-    }
-}
 
 #[derive(Debug, Clone, Default)]
 struct DocumentState {
@@ -34,61 +22,65 @@ struct Backend {
     client: Client,
     config: RwLock<FormatterConfig>,
     documents: RwLock<HashMap<Url, DocumentState>>,
+    parsing: Parsing,
+}
+
+/// `RequestFailed` of LSP 3.17, which tower-lsp 0.20 does not define.
+const REQUEST_FAILED: ErrorCode = ErrorCode::ServerError(-32803);
+
+/// The documents being formatted. A parse cannot be stopped, and it runs to
+/// the end even if its request is cancelled, so a document stays here until
+/// its parse ends.
+type Parsing = Arc<Mutex<HashSet<Url>>>;
+
+/// Keeps a document in `Parsing` until it is dropped.
+struct ParsingGuard {
+    parsing: Parsing,
+    uri: Url,
+}
+
+impl ParsingGuard {
+    /// Returns `None` if the document is already being formatted.
+    fn new(parsing: &Parsing, uri: &Url) -> Option<Self> {
+        let mut documents = parsing.lock().unwrap_or_else(PoisonError::into_inner);
+        documents.insert(uri.clone()).then(|| Self {
+            parsing: Arc::clone(parsing),
+            uri: uri.clone(),
+        })
+    }
+}
+
+impl Drop for ParsingGuard {
+    fn drop(&mut self) {
+        let mut documents = self.parsing.lock().unwrap_or_else(PoisonError::into_inner);
+        documents.remove(&self.uri);
+    }
 }
 
 impl Backend {
-    fn format_text(&self, text: &str) -> String {
-        text.replace('、', "，").replace('。', "．")
-    }
-
-    fn document_end_position(text: &str) -> Position {
-        let mut line_index: u32 = 0;
-        let mut last_line = "";
-
-        for line in text.split('\n') {
-            last_line = line;
-            line_index = line_index.saturating_add(1);
-        }
-
-        if line_index == 0 {
-            return Position::new(0, 0);
-        }
-
-        let last_line_index = line_index - 1;
-        let character = last_line.encode_utf16().count() as u32;
-        Position::new(last_line_index, character)
-    }
-
-    fn update_config_from_value(config: &mut FormatterConfig, value: serde_json::Value) {
-        if let Ok(parsed) = serde_json::from_value::<FormatterConfig>(value.clone()) {
-            *config = parsed;
-            return;
-        }
-
-        if let Some(settings_value) = value.get("settings") {
-            if let Ok(parsed) = serde_json::from_value::<FormatterConfig>(settings_value.clone()) {
-                *config = parsed;
+    async fn update_config(&self, value: serde_json::Value) {
+        match FormatterConfig::from_value(&value) {
+            Ok(Some(parsed)) => *self.config.write().await = parsed,
+            Ok(None) => {}
+            Err(error) => {
+                self.client
+                    .log_message(
+                        MessageType::WARNING,
+                        format!("ignored invalid settings: {error}"),
+                    )
+                    .await;
             }
         }
-    }
-
-    async fn is_target_language(&self, uri: &Url) -> bool {
-        let documents = self.documents.read().await;
-        let Some(doc) = documents.get(uri) else {
-            return false;
-        };
-        let Some(language_id) = doc.language_id.as_deref() else {
-            return false;
-        };
-
-        let config = self.config.read().await;
-        if !config.enabled {
-            return false;
+        // Also when no key is known, e.g. only a misspelled one.
+        let unknown = FormatterConfig::unknown_keys(&value);
+        if !unknown.is_empty() {
+            self.client
+                .log_message(
+                    MessageType::WARNING,
+                    format!("ignored unknown settings: {}", unknown.join(", ")),
+                )
+                .await;
         }
-        config
-            .target_languages
-            .iter()
-            .any(|lang| lang == language_id)
     }
 }
 
@@ -96,8 +88,7 @@ impl Backend {
 impl LanguageServer for Backend {
     async fn initialize(&self, params: InitializeParams) -> Result<InitializeResult> {
         if let Some(init_options) = params.initialization_options {
-            let mut config = self.config.write().await;
-            Self::update_config_from_value(&mut config, init_options);
+            self.update_config(init_options).await;
         }
 
         let capabilities = ServerCapabilities {
@@ -127,8 +118,7 @@ impl LanguageServer for Backend {
     }
 
     async fn did_change_configuration(&self, params: DidChangeConfigurationParams) {
-        let mut config = self.config.write().await;
-        Self::update_config_from_value(&mut config, params.settings);
+        self.update_config(params.settings).await;
     }
 
     async fn did_open(&self, params: DidOpenTextDocumentParams) {
@@ -157,14 +147,8 @@ impl LanguageServer for Backend {
     }
 
     async fn formatting(&self, params: DocumentFormattingParams) -> Result<Option<Vec<TextEdit>>> {
-        {
-            let config = self.config.read().await;
-            if !config.format_on_save {
-                return Ok(Some(Vec::new()));
-            }
-        }
-
-        if !self.is_target_language(&params.text_document.uri).await {
+        let config = self.config.read().await.clone();
+        if !config.enabled || !config.format_on_save {
             return Ok(Some(Vec::new()));
         }
 
@@ -172,24 +156,113 @@ impl LanguageServer for Backend {
         let Some(doc) = documents.get(&params.text_document.uri) else {
             return Ok(Some(Vec::new()));
         };
-
-        let formatted = self.format_text(&doc.text);
-        if formatted == doc.text {
+        let Some(language_id) = doc.language_id.as_deref() else {
+            return Ok(Some(Vec::new()));
+        };
+        if !config
+            .target_languages
+            .iter()
+            .any(|lang| lang == language_id)
+        {
             return Ok(Some(Vec::new()));
         }
 
-        let end = Self::document_end_position(&doc.text);
-        let edit = TextEdit {
-            range: Range::new(Position::new(0, 0), end),
-            new_text: formatted,
-        };
+        let language_id = language_id.to_string();
+        let text: Arc<str> = doc.text.as_str().into();
+        // Release the lock before parsing, so that document updates are not
+        // blocked meanwhile.
+        drop(documents);
 
-        Ok(Some(vec![edit]))
+        // Parsing a large Markdown document can take seconds. Without this
+        // check, each save would start another parse while earlier ones still
+        // run, and requests waiting for them would fill the few slots in
+        // which tower-lsp handles messages (4 by default). A skipped request
+        // fails rather than returning no edits, so that the client can tell
+        // that the document was not formatted.
+        let uri = &params.text_document.uri;
+        let Some(guard) = ParsingGuard::new(&self.parsing, uri) else {
+            return Err(Error {
+                code: REQUEST_FAILED,
+                message: format!(
+                    "{uri}: skipped formatting, still formatting it for an earlier request"
+                )
+                .into(),
+                data: None,
+            });
+        };
+        // The parse runs off the async runtime, so that the server keeps
+        // handling other messages.
+        let parsed = Arc::clone(&text);
+        let result = tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            let text = parsed;
+            let options = FormatOptions {
+                frontmatter_exclude_keys: &config.frontmatter_exclude_keys,
+            };
+            format::convertible_ranges(&language_id, &text, &options).map(|conversion| {
+                (
+                    format::text_edits(&text, &conversion.ranges),
+                    conversion.warnings,
+                )
+            })
+        })
+        .await
+        .unwrap_or_else(|error| Err(format!("formatting failed: {error}")));
+
+        // The edits are for the text when the request arrived. The client may
+        // apply them to the current text, where they would replace other
+        // characters. The text is compared rather than the version, which may
+        // start again from the same number when the document is closed and
+        // opened again.
+        let documents = self.documents.read().await;
+        if documents.get(uri).map(|doc| doc.text.as_str()) != Some(&*text) {
+            return Err(Error {
+                code: ErrorCode::ContentModified,
+                message: format!("{uri}: skipped formatting, the document changed meanwhile")
+                    .into(),
+                data: None,
+            });
+        }
+        drop(documents);
+
+        match result {
+            Ok((edits, warnings)) => {
+                for warning in warnings {
+                    self.client
+                        .log_message(
+                            MessageType::WARNING,
+                            format!("{}: {warning}", params.text_document.uri),
+                        )
+                        .await;
+                }
+                Ok(Some(edits))
+            }
+            Err(message) => {
+                self.client
+                    .log_message(
+                        MessageType::WARNING,
+                        format!(
+                            "{}: skipped formatting, {message}",
+                            params.text_document.uri
+                        ),
+                    )
+                    .await;
+                Ok(Some(Vec::new()))
+            }
+        }
     }
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    let runtime = tokio::runtime::Runtime::new().expect("failed to start the async runtime");
+    runtime.block_on(serve());
+    // Dropping the runtime would wait for the parses still running, which
+    // cannot be stopped and may take minutes, so the server would not exit
+    // until they end.
+    runtime.shutdown_background();
+}
+
+async fn serve() {
     let stdin = tokio::io::stdin();
     let stdout = tokio::io::stdout();
 
@@ -197,6 +270,7 @@ async fn main() {
         client,
         config: RwLock::new(FormatterConfig::default()),
         documents: RwLock::new(HashMap::new()),
+        parsing: Parsing::default(),
     });
 
     Server::new(stdin, stdout, socket).serve(service).await;
