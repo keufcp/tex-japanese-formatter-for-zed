@@ -414,16 +414,20 @@ fn run_on_parser_thread<T: Send>(
         // panic is treated as a parse failure, so that the server keeps
         // responding.
         parser.join().unwrap_or_else(|payload| {
-            let reason = payload
-                .downcast_ref::<&str>()
-                .map(|message| message.to_string())
-                .or_else(|| payload.downcast_ref::<String>().cloned())
-                .unwrap_or_else(|| "unknown panic".to_string());
             Err(format!(
-                "failed to parse document: the parser panicked: {reason}"
+                "failed to parse document: the parser panicked: {}",
+                panic_reason(payload.as_ref())
             ))
         })
     })
+}
+
+fn panic_reason(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|message| message.to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown panic".to_string())
 }
 
 fn parse(
@@ -436,6 +440,27 @@ fn parse(
     options.constructs.gfm_autolink_literal = literal_autolinks;
     options.constructs.label_start_image = images;
     markdown::to_mdast(text, &options)
+}
+
+/// `parse`, for the parses after the first one. markdown-rs 1.0.0 panics on
+/// some documents that it parses with other constructs, so a panic is taken
+/// as a failure of that parse, not of the document.
+fn parse_again(
+    text: &str,
+    flavor: Flavor,
+    literal_autolinks: bool,
+    images: bool,
+) -> Result<Node, Message> {
+    std::panic::catch_unwind(|| parse(text, flavor, literal_autolinks, images)).unwrap_or_else(
+        |payload| {
+            Err(Message {
+                place: None,
+                reason: format!("the parser panicked: {}", panic_reason(payload.as_ref())),
+                rule_id: Box::new("panic".to_string()),
+                source: Box::new("markdown-rs".to_string()),
+            })
+        },
+    )
 }
 
 fn analyze(text: &str, flavor: Flavor, options: &FormatOptions) -> Result<Conversion, String> {
@@ -487,10 +512,10 @@ fn prose_without_literal_autolinks(
     links: Vec<LiteralAutolink>,
     warnings: &mut Vec<String>,
 ) -> Vec<Range<usize>> {
-    let tree = match parse(text, flavor, false, true) {
+    let tree = match parse_again(text, flavor, false, true) {
         Ok(tree) => tree,
         Err(message) => {
-            let parse_without_images = || parse(text, flavor, true, false);
+            let parse_without_images = || parse_again(text, flavor, true, false);
             return prose_outside_links(
                 text,
                 prose,
@@ -2181,6 +2206,31 @@ mod tests {
                 "{:?}",
                 conversion.warnings
             );
+        }
+    }
+
+    #[test]
+    fn panics_in_the_parse_without_literal_autolinks_are_parse_failures() {
+        use super::{Flavor, FormatOptions, convertible_ranges};
+        use crate::format::apply;
+
+        let options = FormatOptions {
+            frontmatter_exclude_keys: &[],
+        };
+        // markdown-rs 1.0.0 panics when parsing these without literal
+        // autolinks. Only the heading is left unconverted, as when the parse
+        // returns an error (reported in review).
+        for input in [
+            "見出し、<A>https://x.example/`</A>`\n===\n\n本文、です。\n",
+            "見出し、<A>https://x.example/[</A>](u)\n===\n\n本文、です。\n",
+        ] {
+            let conversion = convertible_ranges(input, Flavor::Mdx, &options).unwrap();
+            let expected = input.replace("本文、です。", "本文，です．");
+            assert_eq!(apply(input, &conversion.ranges), expected);
+            assert_eq!(conversion.warnings.len(), 1, "{:?}", conversion.warnings);
+            let warning = &conversion.warnings[0];
+            assert!(warning.contains("at line 1,"), "{warning}");
+            assert!(warning.contains("the parser panicked"), "{warning}");
         }
     }
 
