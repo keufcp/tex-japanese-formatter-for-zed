@@ -48,7 +48,6 @@ fn parse_options(flavor: Flavor, text: &str) -> ParseOptions {
 
     ParseOptions {
         constructs: Constructs {
-            frontmatter: true,
             math_flow: true,
             math_text: true,
             ..constructs
@@ -433,10 +432,12 @@ fn panic_reason(payload: &(dyn std::any::Any + Send)) -> String {
 fn parse(
     text: &str,
     flavor: Flavor,
+    frontmatter: bool,
     literal_autolinks: bool,
     images: bool,
 ) -> Result<Node, Message> {
     let mut options = parse_options(flavor, text);
+    options.constructs.frontmatter = frontmatter;
     options.constructs.gfm_autolink_literal = literal_autolinks;
     options.constructs.label_start_image = images;
     markdown::to_mdast(text, &options)
@@ -448,24 +449,36 @@ fn parse(
 fn parse_again(
     text: &str,
     flavor: Flavor,
+    frontmatter: bool,
     literal_autolinks: bool,
     images: bool,
 ) -> Result<Node, Message> {
-    std::panic::catch_unwind(|| parse(text, flavor, literal_autolinks, images)).unwrap_or_else(
-        |payload| {
+    std::panic::catch_unwind(|| parse(text, flavor, frontmatter, literal_autolinks, images))
+        .unwrap_or_else(|payload| {
             Err(Message {
                 place: None,
                 reason: format!("the parser panicked: {}", panic_reason(payload.as_ref())),
                 rule_id: Box::new("panic".to_string()),
                 source: Box::new("markdown-rs".to_string()),
             })
-        },
-    )
+        })
 }
 
 fn analyze(text: &str, flavor: Flavor, options: &FormatOptions) -> Result<Conversion, String> {
-    let tree = parse(text, flavor, true, true)
-        .map_err(|message| format!("failed to parse document: {message}"))?;
+    let parse = |frontmatter| {
+        parse(text, flavor, frontmatter, true, true)
+            .map_err(|message| format!("failed to parse document: {message}"))
+    };
+    let mut tree = parse(true)?;
+    let first = tree.children().and_then(|children| children.first());
+    let frontmatter = matches!(first, Some(Node::Yaml(_) | Node::Toml(_)));
+    // When markdown-rs 1.0.0 looks for frontmatter and finds no closing fence,
+    // it takes the block quotes and lists after the opening one as paragraphs
+    // (https://github.com/wooorm/markdown-rs/issues/284). So the document is
+    // parsed again without looking for it.
+    if !frontmatter && (text.starts_with("---") || text.starts_with("+++")) {
+        tree = parse(false)?;
+    }
 
     let mut ranges = Vec::new();
     let mut warnings = Vec::new();
@@ -484,7 +497,8 @@ fn analyze(text: &str, flavor: Flavor, options: &FormatOptions) -> Result<Conver
     let mut links = Vec::new();
     collect(&tree, text, &mut prose, &mut links);
     if !links.is_empty() {
-        prose = prose_without_literal_autolinks(text, flavor, prose, links, &mut warnings);
+        prose =
+            prose_without_literal_autolinks(text, flavor, frontmatter, prose, links, &mut warnings);
     }
     ranges.extend(prose);
     Ok(Conversion { ranges, warnings })
@@ -508,14 +522,15 @@ fn analyze(text: &str, flavor: Flavor, options: &FormatOptions) -> Result<Conver
 fn prose_without_literal_autolinks(
     text: &str,
     flavor: Flavor,
+    frontmatter: bool,
     prose: Vec<Range<usize>>,
     links: Vec<LiteralAutolink>,
     warnings: &mut Vec<String>,
 ) -> Vec<Range<usize>> {
-    let tree = match parse_again(text, flavor, false, true) {
+    let tree = match parse_again(text, flavor, frontmatter, false, true) {
         Ok(tree) => tree,
         Err(message) => {
-            let parse_without_images = || parse_again(text, flavor, true, false);
+            let parse_without_images = || parse_again(text, flavor, frontmatter, true, false);
             return prose_outside_links(
                 text,
                 prose,
@@ -2286,10 +2301,10 @@ mod tests {
         use crate::format::apply;
 
         let input = "![配列 \\[1、2\\]](a.png)、です。\n\n![図](a.png)、です。\n\n次、https://b.example/{a b}\n";
-        let tree = parse(input, Flavor::Mdx, true, true).unwrap();
+        let tree = parse(input, Flavor::Mdx, false, true, true).unwrap();
         let (mut prose, mut links) = (Vec::new(), Vec::new());
         collect(&tree, input, &mut prose, &mut links);
-        let message = parse(input, Flavor::Mdx, false, true).unwrap_err();
+        let message = parse(input, Flavor::Mdx, false, false, true).unwrap_err();
         let failure = || {
             Err(Message {
                 place: None,
@@ -2388,6 +2403,36 @@ mod tests {
     fn line_breaks() {
         assert_eq!(super::line_breaks("a\r\nb\rc\nd"), 3);
         assert_eq!(super::line_breaks(""), 0);
+    }
+
+    #[test]
+    fn opening_fences_without_a_closing_one_do_not_hide_containers() {
+        for (input, expected) in [
+            (
+                "---\n\n本文、\n\n- ```js\n  const a = \"、\";\n  ```\n",
+                "---\n\n本文，\n\n- ```js\n  const a = \"、\";\n  ```\n",
+            ),
+            (
+                "+++\n\n> ~~~\n> a、\n> ~~~\n\n本文、\n",
+                "+++\n\n> ~~~\n> a、\n> ~~~\n\n本文，\n",
+            ),
+            (
+                "---\n\n> [図、]: ./図、.png\n\n本文、\n",
+                "---\n\n> [図、]: ./図、.png\n\n本文，\n",
+            ),
+            (
+                "---\ntitle: 題、\n\n- ```\n  a、\n  ```\n",
+                "---\ntitle: 題，\n\n- ```\n  a、\n  ```\n",
+            ),
+            // Parsed again without literal autolinks.
+            (
+                "---\n\n（https://a.example）は`、`、\n\n- ```\n  a、\n  ```\n",
+                "---\n\n（https://a.example）は`、`，\n\n- ```\n  a、\n  ```\n",
+            ),
+        ] {
+            assert_eq!(md(input), expected);
+            assert_eq!(mdx(input), expected);
+        }
     }
 
     #[test]
