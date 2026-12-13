@@ -33,7 +33,10 @@ pub fn value_ranges(source: &str, exclude_keys: &[String]) -> Result<Vec<Range<u
     let mut ranges = Vec::new();
     let mut stack: Vec<Container> = Vec::new();
 
-    for result in Parser::new_from_str(source) {
+    // Comments are not used, and the number of them to look past is limited
+    // if they are emitted.
+    let options = granit_parser::options! { emit_comments: false };
+    for result in Parser::new_from_str_with_options(source, options) {
         let (event, span) = result.map_err(|error| YamlError {
             line: error.marker().line(),
             message: error.info().to_string(),
@@ -256,6 +259,19 @@ mod tests {
         assert_eq!(
             convert("a: {x: 値、, 下書き} # 注、\nb: 次、\n", &[]),
             "a: {x: 値，, 下書き} # 注、\nb: 次，\n"
+        );
+    }
+
+    #[test]
+    fn many_comments_after_keys_without_values() {
+        let comments = "# 注、\n".repeat(1_000);
+        assert_eq!(
+            convert(&format!("a: 値、\nb:\n{comments}c: [値、]\n"), &[]),
+            format!("a: 値，\nb:\n{comments}c: [値，]\n")
+        );
+        assert_eq!(
+            convert(&format!("a:\n{comments}  b: 値、\n"), &[]),
+            format!("a:\n{comments}  b: 値，\n")
         );
     }
 
