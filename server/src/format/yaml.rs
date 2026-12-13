@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use saphyr_parser::{Event, Parser, ScalarStyle};
+use granit_parser::{Event, Parser};
 
 struct Container {
     is_mapping: bool,
@@ -28,13 +28,6 @@ pub struct YamlError {
 /// Returns the byte ranges of scalar values in `source`.
 /// If the YAML cannot be parsed, returns the error and nothing is converted.
 pub fn value_ranges(source: &str, exclude_keys: &[String]) -> Result<Vec<Range<usize>>, YamlError> {
-    let char_to_byte: Vec<usize> = source
-        .char_indices()
-        .map(|(offset, _)| offset)
-        .chain(std::iter::once(source.len()))
-        .collect();
-    let to_byte = |index: usize| char_to_byte.get(index).copied().unwrap_or(source.len());
-
     let mut ranges = Vec::new();
     let mut stack: Vec<Container> = Vec::new();
 
@@ -45,44 +38,39 @@ pub fn value_ranges(source: &str, exclude_keys: &[String]) -> Result<Vec<Range<u
         })?;
 
         match event {
-            Event::Scalar(value, style, ..) => {
+            Event::Scalar { value, .. } => {
                 let (is_key, convert) = node_role(&stack, exclude_keys);
                 if is_key {
                     if stack.len() == 1 {
                         stack[0].current_key = Some(value.into_owned());
                     }
-                } else if convert && !value.is_empty() {
-                    // The span of an empty value, such as of `b` in
-                    // `{a: 1, b} # comment`, may extend to the comment.
-                    let start = to_byte(span.start.index());
-                    let end = to_byte(span.end.index());
-                    let start = scalar_content_start(source, start, end, style);
-                    let end = quoted_scalar_end(source, start, end, style);
-                    ranges.push(start..end);
+                } else if convert {
+                    // Parsing a `&str` always gives byte ranges.
+                    ranges.extend(span.byte_range());
                 }
                 finish_node(&mut stack, is_key);
             }
-            Event::Alias(_) => {
+            Event::Alias { .. } => {
                 let (is_key, _) = node_role(&stack, exclude_keys);
                 if is_key {
                     forget_top_level_key(&mut stack);
                 }
                 finish_node(&mut stack, is_key);
             }
-            Event::MappingStart(..) | Event::SequenceStart(..) => {
+            Event::MappingStart { .. } | Event::SequenceStart { .. } => {
                 let (is_key, convert) = node_role(&stack, exclude_keys);
                 if is_key {
                     forget_top_level_key(&mut stack);
                 }
                 stack.push(Container {
-                    is_mapping: matches!(event, Event::MappingStart(..)),
+                    is_mapping: matches!(event, Event::MappingStart { .. }),
                     expect_key: true,
                     is_key,
                     convert: convert && !is_key,
                     current_key: None,
                 });
             }
-            Event::MappingEnd | Event::SequenceEnd => {
+            Event::MappingEnd { .. } | Event::SequenceEnd { .. } => {
                 if let Some(container) = stack.pop() {
                     finish_node(&mut stack, container.is_key);
                 }
@@ -94,36 +82,6 @@ pub fn value_ranges(source: &str, exclude_keys: &[String]) -> Result<Vec<Range<u
     Ok(ranges)
 }
 
-/// The span of a scalar may include its anchor (`&name`), its tag (`!tag`),
-/// comments after them and, for block scalars, the header line (`|` or `>`
-/// with a comment). Returns where the actual content begins.
-fn scalar_content_start(source: &str, start: usize, end: usize, style: ScalarStyle) -> usize {
-    let mut position = start;
-    loop {
-        let rest = &source[position..end];
-        let token_end = if rest.starts_with(['&', '!']) {
-            rest.find(char::is_whitespace).unwrap_or(rest.len())
-        } else if position > start && rest.starts_with('#') {
-            // A comment after an anchor or a tag runs to the end of the line.
-            line_break(rest).map_or(rest.len(), |(index, _)| index)
-        } else {
-            break;
-        };
-        let after = &rest[token_end..];
-        let content = after.trim_start_matches([' ', '\t', '\r', '\n']);
-        position += token_end + (after.len() - content.len());
-    }
-
-    if matches!(style, ScalarStyle::Literal | ScalarStyle::Folded) {
-        if let Some((index, len)) = line_break(&source[position..end]) {
-            position += index + len;
-        } else {
-            position = end;
-        }
-    }
-    position
-}
-
 /// The position and length of the first line break: `\r\n`, `\n` or `\r`.
 pub(super) fn line_break(text: &str) -> Option<(usize, usize)> {
     let index = text.find(['\r', '\n'])?;
@@ -133,34 +91,6 @@ pub(super) fn line_break(text: &str) -> Option<(usize, usize)> {
         1
     };
     Some((index, len))
-}
-
-/// The span of a quoted scalar may extend to a comment on the same line
-/// (`"x" # comment`). Returns the position just after the closing quote.
-fn quoted_scalar_end(source: &str, start: usize, end: usize, style: ScalarStyle) -> usize {
-    let quote = match style {
-        ScalarStyle::SingleQuoted => '\'',
-        ScalarStyle::DoubleQuoted => '"',
-        _ => return end,
-    };
-    let text = &source[start..end];
-    let mut chars = text.char_indices();
-    if chars.next().map(|(_, c)| c) != Some(quote) {
-        return end;
-    }
-    while let Some((index, c)) = chars.next() {
-        // `\"` escapes in double quotes, `''` in single quotes.
-        if quote == '"' && c == '\\' {
-            chars.next();
-        } else if c == quote {
-            if quote == '\'' && text[index + 1..].starts_with('\'') {
-                chars.next();
-            } else {
-                return start + index + 1;
-            }
-        }
-    }
-    end
 }
 
 /// Determines whether the next node is a mapping key and whether its
@@ -302,7 +232,6 @@ mod tests {
 
     #[test]
     fn comments_after_keys_without_values_are_untouched() {
-        // The span of the missing value may extend to the comment.
         for source in [
             "tags: {論文, 下書き} # 公開前、要確認。\n",
             "a: {x: 1, 下書き } # 注、\n",
