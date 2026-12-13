@@ -51,7 +51,9 @@ pub fn value_ranges(source: &str, exclude_keys: &[String]) -> Result<Vec<Range<u
                     if stack.len() == 1 {
                         stack[0].current_key = Some(value.into_owned());
                     }
-                } else if convert {
+                } else if convert && !value.is_empty() {
+                    // The span of an empty value, such as of `b` in
+                    // `{a: 1, b} # comment`, may extend to the comment.
                     let start = to_byte(span.start.index());
                     let end = to_byte(span.end.index());
                     let start = scalar_content_start(source, start, end, style);
@@ -296,6 +298,27 @@ mod tests {
         assert_eq!(line_break("ab\ncd"), Some((2, 1)));
         assert_eq!(line_break("\r"), Some((0, 1)));
         assert_eq!(line_break("abc"), None);
+    }
+
+    #[test]
+    fn comments_after_keys_without_values_are_untouched() {
+        // The span of the missing value may extend to the comment.
+        for source in [
+            "tags: {論文, 下書き} # 公開前、要確認。\n",
+            "a: {x: 1, 下書き } # 注、\n",
+            "a: {\"x\"} # 注、\n",
+            "a: {下書き, } # 注、\n",
+            "a: {x: } # 注、\n",
+            "a: # 注、\nb: 1\n",
+            "a: \"\" # 注、\n",
+            "a: | # 注、\nb: 1\n",
+        ] {
+            assert_eq!(convert(source, &[]), source);
+        }
+        assert_eq!(
+            convert("a: {x: 値、, 下書き} # 注、\nb: 次、\n", &[]),
+            "a: {x: 値，, 下書き} # 注、\nb: 次，\n"
+        );
     }
 
     #[test]
