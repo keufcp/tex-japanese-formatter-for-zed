@@ -5,6 +5,8 @@ use std::ops::Range;
 
 use granit_parser::{Event, Parser};
 
+use super::replacement;
+
 struct Container {
     is_mapping: bool,
     /// For mappings: whether the next node is a key.
@@ -44,8 +46,10 @@ pub fn value_ranges(source: &str, exclude_keys: &[String]) -> Result<Vec<Range<u
                     if stack.len() == 1 {
                         stack[0].current_key = Some(value.into_owned());
                     }
-                } else if convert {
-                    // Parsing a `&str` always gives byte ranges.
+                } else if convert && value.chars().any(|c| replacement(c).is_some()) {
+                    // The span of an empty block scalar at the end starts at
+                    // its header, so values with nothing to convert are left
+                    // out. Parsing a `&str` always gives byte ranges.
                     ranges.extend(span.byte_range());
                 }
                 finish_node(&mut stack, is_key);
@@ -241,6 +245,11 @@ mod tests {
             "a: # 注、\nb: 1\n",
             "a: \"\" # 注、\n",
             "a: | # 注、\nb: 1\n",
+            "a: | # 注、\n",
+            "a: > # 注、\n",
+            "a: |+ # 注、\n\n",
+            "a: &x | # 注、",
+            "- >- # 注、\n",
         ] {
             assert_eq!(convert(source, &[]), source);
         }
