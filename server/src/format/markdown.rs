@@ -438,16 +438,31 @@ fn analyze(text: &str, flavor: Flavor, options: &FormatOptions) -> Result<Conver
         parse(text, flavor, frontmatter, true, true)
             .map_err(|message| format!("failed to parse document: {message}"))
     };
-    let mut tree = parse(true)?;
-    let first = tree.children().and_then(|children| children.first());
-    let frontmatter = matches!(first, Some(Node::Yaml(_) | Node::Toml(_)));
+    let opens_frontmatter = text.starts_with("---") || text.starts_with("+++");
+    let has_frontmatter = |tree: &Node| {
+        let first = tree.children().and_then(|children| children.first());
+        matches!(first, Some(Node::Yaml(_) | Node::Toml(_)))
+    };
     // When markdown-rs 1.0.0 looks for frontmatter and finds no closing fence,
     // it takes the block quotes and lists after the opening one as paragraphs
     // (https://github.com/wooorm/markdown-rs/issues/284). So the document is
     // parsed again without looking for it.
-    if !frontmatter && (text.starts_with("---") || text.starts_with("+++")) {
-        tree = parse(false)?;
-    }
+    let (tree, frontmatter) = match parse(true) {
+        Ok(tree) if has_frontmatter(&tree) => (tree, true),
+        Ok(tree) if !opens_frontmatter => (tree, false),
+        Ok(_) => (parse(false)?, false),
+        // In MDX, the lines of those block quotes and lists may then be taken
+        // into JSX or expressions that fail to parse. Whether the frontmatter
+        // is closed is found by parsing the document as Markdown, which has
+        // neither. If it is closed, the error is not caused by that.
+        Err(error) if opens_frontmatter => {
+            match parse_again(text, Flavor::Markdown, true, true, true) {
+                Ok(markdown) if !has_frontmatter(&markdown) => (parse(false)?, false),
+                _ => return Err(error),
+            }
+        }
+        Err(error) => return Err(error),
+    };
 
     let mut ranges = Vec::new();
     let mut warnings = Vec::new();
@@ -2414,6 +2429,39 @@ mod tests {
         ] {
             assert_eq!(md(input), expected);
             assert_eq!(mdx(input), expected);
+        }
+    }
+
+    #[test]
+    fn opening_fences_without_a_closing_one_do_not_break_jsx_and_expressions() {
+        // In MDX, the lines of the block quotes and lists taken as
+        // paragraphs end up in JSX and expressions that fail to parse.
+        for (input, expected) in [
+            (
+                "---\n\n本文、です。\n\n> <Chart\n>   data={[1, 2]}\n> />\n",
+                "---\n\n本文，です．\n\n> <Chart\n>   data={[1, 2]}\n> />\n",
+            ),
+            (
+                "---\n\n本文、です。\n\n> {items.map((item) => (\n>   <li key={item}>{item}</li>\n> ))}\n",
+                "---\n\n本文，です．\n\n> {items.map((item) => (\n>   <li key={item}>{item}</li>\n> ))}\n",
+            ),
+            (
+                "---\n\n本文、です。\n\n- {items.map((item) => (\n    <li key={item}>{item}</li>\n  ))}\n",
+                "---\n\n本文，です．\n\n- {items.map((item) => (\n    <li key={item}>{item}</li>\n  ))}\n",
+            ),
+            (
+                "+++\n\n本文、です。\n\n> ~~~js\n> const a = {\n> ~~~\n",
+                "+++\n\n本文，です．\n\n> ~~~js\n> const a = {\n> ~~~\n",
+            ),
+        ] {
+            assert_eq!(mdx(input), expected);
+        }
+        // With closed frontmatter, an error in the document is reported.
+        for input in [
+            "---\ntitle: 題、\n---\n\n本文{1 2 3}、\n",
+            "+++\ntitle = \"題、\"\n+++\n\n<A>本文、\n",
+        ] {
+            assert!(format("mdx", input, &[]).is_err(), "{input}");
         }
     }
 
