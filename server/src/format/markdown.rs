@@ -112,7 +112,6 @@ fn esm_signal(source: &str, at_end: impl FnOnce() -> bool) -> MdxSignal {
     };
     signal(
         Some(error),
-        source,
         source.trim_end().len(),
         0,
         Code::Esm { at_end: at_end() },
@@ -160,7 +159,6 @@ fn expression_signal(value: &str, kind: &MdxExpressionKind) -> MdxSignal {
     }
     signal(
         errors.errors().next(),
-        &source,
         prefix.len() + value.trim_end().len(),
         prefix.len(),
         Code::Expression {
@@ -259,12 +257,13 @@ enum Code {
     /// is.
     Esm { at_end: bool },
     /// After `Eof`, markdown-rs reads on to the next `}`, and if there is
-    /// none, reports the error at the end of the document. So only errors
-    /// that cut the code short ask for more input: "Expected `}` but found
-    /// EOF" points at the end, and an unterminated string, template literal,
-    /// comment or regular expression spans up to it. Other errors may also
-    /// reach the end, such as `x as any` with a label over the whole
-    /// expression, and they are reported where they start.
+    /// none, reports the error where it stops looking: at the end of the
+    /// paragraph or the document. Like mdx-js, any error that reaches the
+    /// end asks for more input, as the messages of oxc do not tell whether
+    /// the code was cut short: an unterminated template literal in
+    /// `` f(`a `` is reported as an unexpected token. So an error that
+    /// reaches the end in complete code, as `x as any` with a label over the
+    /// whole expression does, is reported there too.
     Expression {
         /// Where the `}` added after a spread (`({...props})`) is in the
         /// source. It stands for the `}` that ends the expression in the
@@ -274,12 +273,11 @@ enum Code {
     },
 }
 
-/// Turns the first syntax error of `source` into a signal for markdown-rs.
-/// `content_end` is where the code ends in `source`, and `prefix_len` is
-/// the length of the text added before the code.
+/// Turns the first syntax error of the parsed source into a signal for
+/// markdown-rs. `content_end` is where the code ends in the source, and
+/// `prefix_len` is the length of the text added before the code.
 fn signal(
     error: Option<&OxcDiagnostic>,
-    source: &str,
     content_end: usize,
     prefix_len: usize,
     code: Code,
@@ -303,22 +301,9 @@ fn signal(
             (start, start + label.len() as usize)
         })
         .collect();
-    // An unterminated regular expression in an expression is reported as an
-    // unexpected token from its `/` to the end, and so is an unterminated
-    // string where a property key is expected, as in `{ 'a`. A closed
-    // string, as in `{a 'b'}`, is an error where it is.
-    let unterminated = |start: usize, end: usize| {
-        let label = source.get(start..end).unwrap_or(&source[start..]);
-        error.message.starts_with("Unterminated")
-            || label.starts_with('/')
-            || (label.starts_with(['\'', '"']) && !closes_string(label))
-    };
     let needs_more = spans.iter().any(|&(start, end)| match code {
         Code::Esm { at_end } => !at_end && end >= content_end,
-        Code::Expression { closing_brace } => {
-            closing_brace != Some(start)
-                && (start >= content_end || (end >= content_end && unterminated(start, end)))
-        }
+        Code::Expression { closing_brace } => closing_brace != Some(start) && end >= content_end,
     });
     if spans.is_empty() || needs_more {
         MdxSignal::Eof(error.message.to_string(), source_name, rule_id)
@@ -331,22 +316,6 @@ fn signal(
             rule_id,
         )
     }
-}
-
-/// Whether the string literal that `label` starts with is closed in it.
-fn closes_string(label: &str) -> bool {
-    let mut chars = label.chars();
-    let Some(quote) = chars.next() else {
-        return false;
-    };
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            chars.next();
-        } else if c == quote {
-            return true;
-        }
-    }
-    false
 }
 
 /// The stack size of the thread that parses a document.
@@ -1506,7 +1475,9 @@ mod tests {
             "{/* 注、 */}\n\n",
             "{`、${ {a: '}'}.a }`}後、\n\n",
             "本文{/[}、]/.test(x)}と{a / 2}です。\n\n",
-            "本文{{ 'a}、': 1, \"b}\": 2 }['a}、']}です。\n",
+            "本文{{ 'a}、': 1, \"b}\": 2 }['a}、']}です。\n\n",
+            "本文{f(`}、`)}と{String.raw(`a{b}`)}です。\n\n",
+            "<A b={[`}、`]} c={dedent(`\n  function f() {\n    return 1\n  }\n`)} />本文、\n",
         );
         let expected = concat!(
             "本文{'}、'}です．\n\n",
@@ -1516,7 +1487,9 @@ mod tests {
             "{/* 注、 */}\n\n",
             "{`、${ {a: '}'}.a }`}後，\n\n",
             "本文{/[}、]/.test(x)}と{a / 2}です．\n\n",
-            "本文{{ 'a}、': 1, \"b}\": 2 }['a}、']}です．\n",
+            "本文{{ 'a}、': 1, \"b}\": 2 }['a}、']}です．\n\n",
+            "本文{f(`}、`)}と{String.raw(`a{b}`)}です．\n\n",
+            "<A b={[`}、`]} c={dedent(`\n  function f() {\n    return 1\n  }\n`)} />本文，\n",
         );
         assert_eq!(mdx(input), expected);
     }
@@ -1571,18 +1544,24 @@ mod tests {
             ("`", &expression),
             ("/[", &expression),
             ("<b c=\"", &expression),
+            ("f(`a", &expression),
+            ("[`", &expression),
+            ("f(`${a}", &value),
+            // Complete code with an error that reaches the end.
+            ("x as any", &expression),
+            ("1 2", &expression),
         ] {
             assert_eq!(kind(source, k.clone()), "eof", "{source}");
         }
-        // Invalid code, also when the error reaches the end.
-        for (source, offset) in [("1 2 3", 2), ("1 2", 2), ("x as any", 0)] {
+        // Invalid code with an error that does not reach the end.
+        for (source, offset) in [("1 2 3", 2), ("1 2 3 4", 2)] {
             match expression_signal(source, &expression) {
                 MdxSignal::Error(_, at, ..) => assert_eq!(at, offset, "{source}"),
                 _ => panic!("expected an error: {source}"),
             }
         }
         assert_eq!(kind("a b c", spread.clone()), "error");
-        assert_eq!(kind("a b", spread.clone()), "error");
+        assert_eq!(kind("a b", spread.clone()), "eof");
         // An error at the added `}` is at the `}` of the document.
         for (source, offset) in [("...", 3), ("... ", 4), ("...a +", 6)] {
             match expression_signal(source, &spread) {
@@ -1594,21 +1573,24 @@ mod tests {
 
     #[test]
     fn mdx_expression_errors_point_at_the_expression() {
-        let error = format("mdx", "{x as any}\n\n本文、\n\n段落。\n", &[]).unwrap_err();
-        assert!(error.contains(" 1:2: "), "{error}");
-        let error = format("mdx", "a\n\nb {1 2}、\n\nc\n", &[]).unwrap_err();
+        let error = format("mdx", "a\n\nb {1 2 3}、\n\nc\n", &[]).unwrap_err();
         assert!(error.contains(" 3:6: "), "{error}");
         let error = format("mdx", "<A {...} />本文、\n\n次。\n", &[]).unwrap_err();
         assert!(error.contains(" 1:8: "), "{error}");
-        // A closed string at the end of the code is where the error is.
-        // Columns count bytes.
-        for input in [
-            "本文{a 'b'}です、\n\n段落、\n\n段落、\n",
-            "本文{a \"b\"}です、\n\n段落、\n\n段落、\n",
-            "本文{a 'b\\'c'}です、\n\n段落、\n\n段落、\n",
+        // An error that reaches the end of the code asks markdown-rs to read
+        // on to the next `}`. With none, it is reported where markdown-rs
+        // stops looking: at the end of the document after a flow expression,
+        // and at the end of the paragraph after a text expression. Columns
+        // count bytes.
+        for (input, place) in [
+            ("{x as any}\n\n本文、\n\n段落。\n", " 6:1: "),
+            ("{1 2}\n\n本文、\n\n段落。\n", " 6:1: "),
+            ("本文{a 'b'}です、\n\n段落、\n", " 1:23: "),
+            ("本文{a \"b\"}です、\n\n段落、\n", " 1:23: "),
+            ("本文{a 'b\\'c'}です、\n\n段落、\n", " 1:26: "),
         ] {
             let error = format("mdx", input, &[]).unwrap_err();
-            assert!(error.contains(" 1:10: "), "{error}");
+            assert!(error.contains(place), "{error}");
         }
     }
 

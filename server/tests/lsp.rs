@@ -453,7 +453,7 @@ fn failed_parse_without_literal_autolinks_is_reported() {
     assert!(warning.starts_with("file:///doc.mdx: "), "{warning}");
     assert!(
         warning.contains(
-            "unconverted at lines 1, 3, could not parse the document without literal autolinks: 1:30:"
+            "unconverted at lines 1, 3, could not parse the document without literal autolinks: 1:56:"
         ),
         "{warning}"
     );
