@@ -422,15 +422,40 @@ fn parse_again(
     literal_autolinks: bool,
     images: bool,
 ) -> Result<Node, Message> {
-    std::panic::catch_unwind(|| parse(text, flavor, frontmatter, literal_autolinks, images))
-        .unwrap_or_else(|payload| {
-            Err(Message {
-                place: None,
-                reason: format!("the parser panicked: {}", panic_reason(payload.as_ref())),
-                rule_id: Box::new("panic".to_string()),
-                source: Box::new("markdown-rs".to_string()),
-            })
+    catch_panic(|| parse(text, flavor, frontmatter, literal_autolinks, images))
+}
+
+fn catch_panic(parse: impl FnOnce() -> Result<Node, Message>) -> Result<Node, Message> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(parse)).unwrap_or_else(|payload| {
+        Err(Message {
+            place: None,
+            reason: format!("the parser panicked: {}", panic_reason(payload.as_ref())),
+            rule_id: Box::new("panic".to_string()),
+            source: Box::new("markdown-rs".to_string()),
         })
+    })
+}
+
+/// Whether the frontmatter that `text` starts with is closed. Frontmatter is
+/// looked for before anything else, and its closing fence is found from the
+/// lines alone, so the other constructs do not change the answer. Block
+/// quotes, lists and footnote definitions are turned off, as markdown-rs 1.0.0
+/// mishandles them after frontmatter that is not closed. MDX is not used, so
+/// JSX and expressions do not fail to parse.
+fn frontmatter_closes(text: &str) -> Result<bool, Message> {
+    let options = ParseOptions {
+        constructs: Constructs {
+            frontmatter: true,
+            block_quote: false,
+            list_item: false,
+            gfm_footnote_definition: false,
+            ..Constructs::gfm()
+        },
+        ..ParseOptions::default()
+    };
+    let tree = catch_panic(|| markdown::to_mdast(text, &options))?;
+    let first = tree.children().and_then(|children| children.first());
+    Ok(matches!(first, Some(Node::Yaml(_) | Node::Toml(_))))
 }
 
 fn analyze(text: &str, flavor: Flavor, options: &FormatOptions) -> Result<Conversion, String> {
@@ -444,24 +469,21 @@ fn analyze(text: &str, flavor: Flavor, options: &FormatOptions) -> Result<Conver
         matches!(first, Some(Node::Yaml(_) | Node::Toml(_)))
     };
     // When markdown-rs 1.0.0 looks for frontmatter and finds no closing fence,
-    // it takes the block quotes and lists after the opening one as paragraphs
-    // (https://github.com/wooorm/markdown-rs/issues/284). So the document is
-    // parsed again without looking for it.
-    let (tree, frontmatter) = match parse(true) {
-        Ok(tree) if has_frontmatter(&tree) => (tree, true),
-        Ok(tree) if !opens_frontmatter => (tree, false),
-        Ok(_) => (parse(false)?, false),
-        // In MDX, the lines of those block quotes and lists may then be taken
-        // into JSX or expressions that fail to parse. Whether the frontmatter
-        // is closed is found by parsing the document as Markdown, which has
-        // neither. If it is closed, the error is not caused by that.
-        Err(error) if opens_frontmatter => {
-            match parse_again(text, Flavor::Markdown, true, true, true) {
-                Ok(markdown) if !has_frontmatter(&markdown) => (parse(false)?, false),
-                _ => return Err(error),
-            }
+    // it takes the block quotes and lists after the opening one as paragraphs.
+    // In MDX, their lines may then be taken into JSX or expressions that fail
+    // to parse, and on some documents that do not end with a line ending it
+    // panics. So the document is parsed again without looking for it, unless
+    // the frontmatter is closed and the failure is not caused by that.
+    let first = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| parse(true)));
+    let (tree, frontmatter) = match first {
+        Ok(Ok(tree)) if has_frontmatter(&tree) => (tree, true),
+        Ok(Ok(tree)) if !opens_frontmatter => (tree, false),
+        Ok(Ok(_)) => (parse(false)?, false),
+        _ if opens_frontmatter && matches!(frontmatter_closes(text), Ok(false)) => {
+            (parse(false)?, false)
         }
-        Err(error) => return Err(error),
+        Ok(Err(error)) => return Err(error),
+        Err(payload) => std::panic::resume_unwind(payload),
     };
 
     let mut ranges = Vec::new();
@@ -1900,7 +1922,6 @@ mod tests {
             "- 項目\n  ```\n  x\n1. 番号、\n",
             "- ```\n1. 番号\n",
             "- $$\n1. 番号\n",
-            "---\n\n>",
         ] {
             for language in ["markdown", "mdx"] {
                 let error = format(language, text, &[]).unwrap_err();
@@ -2462,6 +2483,33 @@ mod tests {
             "+++\ntitle = \"題、\"\n+++\n\n<A>本文、\n",
         ] {
             assert!(format("mdx", input, &[]).is_err(), "{input}");
+        }
+    }
+
+    #[test]
+    fn opening_fences_without_a_closing_one_in_documents_without_a_final_line_ending() {
+        // markdown-rs 1.0.0 panics on these when it looks for frontmatter.
+        for (input, expected) in [
+            (
+                "---\n\n本文、です。\n\n- 項目、",
+                "---\n\n本文，です．\n\n- 項目，",
+            ),
+            (
+                "---\n\n本文、です。\n\n> 引用、",
+                "---\n\n本文，です．\n\n> 引用，",
+            ),
+            (
+                "---\n\n本文、です。\n\n[^1]: 注、",
+                "---\n\n本文，です．\n\n[^1]: 注，",
+            ),
+            (
+                "+++\n\n本文、です。\n\n1. 番号、",
+                "+++\n\n本文，です．\n\n1. 番号，",
+            ),
+            ("---\n\n>", "---\n\n>"),
+        ] {
+            assert_eq!(md(input), expected, "{input:?}");
+            assert_eq!(mdx(input), expected, "{input:?}");
         }
     }
 
