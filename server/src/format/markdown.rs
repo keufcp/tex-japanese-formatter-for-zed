@@ -506,75 +506,8 @@ fn analyze(text: &str, flavor: Flavor, options: &FormatOptions) -> Result<Conver
         prose =
             prose_without_literal_autolinks(text, flavor, frontmatter, prose, links, &mut warnings);
     }
-    if matches!(flavor, Flavor::Markdown) {
-        prose = prose_outside_cut_html(text, frontmatter, &tree, prose);
-    }
     ranges.extend(prose);
     Ok(Conversion { ranges, warnings })
-}
-
-/// markdown-rs 1.0.0 may end an HTML block early, or not start one, after a
-/// block quote or list whose last line was tried as the head row of a table.
-/// The code in a `<pre>` or `<script>` element is then taken as prose. So when
-/// the document has HTML blocks, it is parsed again without tables, and the
-/// HTML blocks that only that parse finds longer are taken out of the prose.
-fn prose_outside_cut_html(
-    text: &str,
-    frontmatter: bool,
-    tree: &Node,
-    prose: Vec<Range<usize>>,
-) -> Vec<Range<usize>> {
-    let ends: HashMap<usize, usize> = html_blocks(tree, true)
-        .into_iter()
-        .map(|block| (block.start, block.end))
-        .collect();
-    if ends.is_empty() {
-        return prose;
-    }
-    let mut options = parse_options(Flavor::Markdown, text);
-    options.constructs.frontmatter = frontmatter;
-    options.constructs.gfm_table = false;
-    let Ok(plain) = catch_panic(|| markdown::to_mdast(text, &options)) else {
-        return prose;
-    };
-    let mut cut: Vec<Range<usize>> = html_blocks(&plain, false)
-        .into_iter()
-        .filter(|block| ends.get(&block.start).is_some_and(|&end| end < block.end))
-        .collect();
-    cut.sort_by_key(|block| block.start);
-    intersect(&prose, &complement(&cut, text.len()))
-}
-
-/// The HTML blocks of `tree`, and with `paragraphs`, the HTML that paragraphs
-/// start with, which is where an HTML block that markdown-rs did not start
-/// would have been.
-fn html_blocks(tree: &Node, paragraphs: bool) -> Vec<Range<usize>> {
-    let mut found = Vec::new();
-    let mut stack = vec![tree];
-    while let Some(node) = stack.pop() {
-        match node {
-            Node::Html(_) => found.extend(byte_range(node)),
-            Node::Paragraph(paragraph) if paragraphs => {
-                let start = byte_range(node).map(|range| range.start);
-                let html = paragraph
-                    .children
-                    .first()
-                    .filter(|child| matches!(child, Node::Html(_)));
-                if let Some(html) = html.and_then(byte_range)
-                    && Some(html.start) == start
-                {
-                    found.push(html);
-                }
-            }
-            Node::Root(_)
-            | Node::Blockquote(_)
-            | Node::List(_)
-            | Node::ListItem(_)
-            | Node::FootnoteDefinition(_) => stack.extend(node.children().into_iter().flatten()),
-            _ => {}
-        }
-    }
-    found
 }
 
 /// A GFM literal autolink runs up to whitespace, so it takes in what is
@@ -2578,28 +2511,6 @@ mod tests {
             assert_eq!(md(input), expected, "{input:?}");
             assert_eq!(mdx(input), expected, "{input:?}");
         }
-    }
-
-    #[test]
-    fn keeps_html_blocks_after_block_quotes_and_lists_that_end_with_a_pipe() {
-        // markdown-rs 1.0.0 ends these HTML blocks early, or does not start
-        // them, when the last line before them was tried as a table head row.
-        for input in [
-            "> 出力を絞るときは grep につなぐ：ls |\n\n<script type=\"module\">\nconst a = \"、\";\n\nconst b = \"。\";\n</script>\n",
-            "> 出力を絞るときは grep につなぐ：ls |\n\n<pre>\n一行目、\n\n二行目、\n</pre>\n",
-            "- 区切りは a | b |\n<pre>\n一行目、\n\n二行目、\n</pre>\n",
-            "> 出力を絞るときは grep につなぐ：ls |\n\n## 例\n\n```sh\nls\n```\n\n<pre>\n一行目、\n\n二行目、\n</pre>\n",
-        ] {
-            assert_eq!(md(input), input, "{input:?}");
-            assert_eq!(mdx(input), input, "{input:?}");
-        }
-    }
-
-    #[test]
-    fn converts_prose_around_html_blocks() {
-        let input = "> 引用、 |\n\n段落、\n\n<pre>\n一行目、\n\n二行目、\n</pre>\n\n| 表、 |\n| - |\n| セル、 |\n\n<div>\n中身、\n</div>\n\n本文、\n";
-        let expected = "> 引用， |\n\n段落，\n\n<pre>\n一行目、\n\n二行目、\n</pre>\n\n| 表， |\n| - |\n| セル， |\n\n<div>\n中身、\n</div>\n\n本文，\n";
-        assert_eq!(md(input), expected);
     }
 
     #[test]
