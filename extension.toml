@@ -1,6 +1,6 @@
 id = "tex-japanese-formatter"
 name = "TeX Japanese Formatter"
-version = "1.0.0"
+version = "1.1.0"
 schema_version = 1
 authors = ["keufcp <keufcp@gmail.com>"]
 description = "TeX Japanese Formatter"
