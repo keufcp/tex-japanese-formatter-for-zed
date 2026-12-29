@@ -19,6 +19,9 @@ jobs:
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             binary: tex-japanese-formatter-lsp
+          - target: aarch64-pc-windows-msvc
+            os: windows-latest
+            binary: tex-japanese-formatter-lsp
           - target: x86_64-apple-darwin
             os: macos-latest
             binary: tex-japanese-formatter-lsp
@@ -60,7 +63,7 @@ jobs:
           set -euo pipefail
           BIN_NAME="${{ matrix.binary }}"
           TARGET="${{ matrix.target }}"
-          if [[ "$TARGET" == "x86_64-pc-windows-msvc" ]]; then
+          if [[ "$TARGET" == *-pc-windows-msvc ]]; then
             SRC="server/target/${TARGET}/release/${BIN_NAME}.exe"
             OUT="${BIN_NAME}-${TARGET}.exe"
           else
