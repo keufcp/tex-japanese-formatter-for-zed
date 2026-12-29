@@ -48,6 +48,7 @@ impl TexJapaneseFormatter {
         let (os, arch) = zed::current_platform();
         match (os, arch) {
             (Os::Windows, Architecture::X8664) => Ok("x86_64-pc-windows-msvc"),
+            (Os::Windows, Architecture::Aarch64) => Ok("aarch64-pc-windows-msvc"),
             (Os::Mac, Architecture::X8664) => Ok("x86_64-apple-darwin"),
             (Os::Mac, Architecture::Aarch64) => Ok("aarch64-apple-darwin"),
             (Os::Linux, Architecture::X8664) => Ok("x86_64-unknown-linux-gnu"),
